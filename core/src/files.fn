@@ -1,0 +1,74 @@
+package sinty.accounts
+
+import linux
+import std.bytes
+import std.text
+
+// Why a file could not be read: the message in Go's words and the kind of
+// failure callers tell apart.
+struct failure {
+    reason String
+    absent bool
+    refused bool
+}
+
+// Words a failed operation on a path the way Go's os package does.
+fn pathError(operation String, path String, error linux.Error) String {
+    operation + " " + path + ": " + linux.ErrorText(linux.ErrorNumber(error))
+}
+
+fn failed(operation String, path String, error linux.Error) failure {
+    const number = linux.ErrorNumber(error)
+    failure {
+        reason = pathError(operation, path, error)
+        absent = number == 2
+        refused = number == 13 || number == 1
+    }
+}
+
+fn plainFailure(reason String) failure {
+    failure { reason = text.Copy(reason) absent = false refused = false }
+}
+
+// The bytes of a file, or why they could not be read.
+fn readFile(path String) Result<own bytes.Bytes, failure> {
+    const opened = linux.OpenToRead(path) else error {
+        return .Err(failed("open", path, error))
+    }
+    const read = readAll(opened, path)
+    linux.CloseDescriptor(opened)
+    read
+}
+
+fn readAll(descriptor i32, path String) Result<own bytes.Bytes, failure> {
+    const memory = plainFailure("read " + path + ": cannot allocate memory")
+    const started = bytes.NewBuilder(268435456) else {
+        return .Err(memory)
+    }
+    var builder = started
+    var reading = true
+    while reading {
+        const chunk = linux.ReadSome(descriptor, 65536) else error {
+            return .Err(failed("read", path, error))
+        }
+        const size = chunk.Len() else {
+            return .Err(memory)
+        }
+        reading = size > 0
+        if reading {
+            builder.Write(chunk) else {
+                return .Err(memory)
+            }
+        }
+    }
+    const done = builder.Finish() else {
+        return .Err(memory)
+    }
+    .Ok(done)
+}
+
+// Joins two parts of a path with one slash.
+fn joined(directory String, name String) String {
+    if text.EndsWith(directory, "/") return directory + name
+    directory + "/" + name
+}

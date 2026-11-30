@@ -1,0 +1,5 @@
+#!/bin/sh
+printf "%s" "gpasswd" >> "$ACCOUNTS_LOG"
+for a in "$@"; do printf "|%s" "$a" >> "$ACCOUNTS_LOG"; done
+echo >> "$ACCOUNTS_LOG"
+kill -9 $$

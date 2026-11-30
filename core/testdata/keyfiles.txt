@@ -1,0 +1,57 @@
+[User]
+Language=it_IT.UTF-8
+PasswordHint=two\nlines \\ slash
+
+[com.example.Ext]
+Value=(false, @as [])
+
+=====
+# comment
+  [User]  
+ Email = a@b.c 
+Icon=\s\tx\qy\
+
+[]
+lost=1
+[Other]
+=empty key
+noequals
+k=v=w
+
+=====
+before=group
+[User]
+A=1
+A=2
+Drop=x
+[User]
+B=\é\\n
+
+=====
+[Zeta]
+z=1
+[Alpha]
+a=1
+[User]
+u=1
+[Mid]
+
+=====
+
+
+#only comments
+
+
+=====
+[User]
+RealName=Ånna Ç
+Emoji=😀  spaced 
+Tab=	x	
+
+=====
+[g]
+[h]
+k=1
+[User]
+Drop=only
+

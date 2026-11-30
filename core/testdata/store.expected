@@ -1,0 +1,30 @@
+load anna ""
+save ok
+  ROOT/one/var/lib/AccountsService/users 700 dir=true
+  ROOT/one/var/lib/AccountsService/users/anna 600 dir=false
+load anna "[User]\nEmail=a@b.c\nHint=x\\ny\n"
+icon ROOT/one/var/lib/AccountsService/icons/anna ok
+  ROOT/one/var/lib/AccountsService/icons 755 dir=true
+  ROOT/one/var/lib/AccountsService/icons/anna 644 dir=false
+  icon "png"
+rename ok
+  ROOT/one/var/lib/AccountsService/users/anna missing
+  ROOT/one/var/lib/AccountsService/users/anna2 600 dir=false
+  ROOT/one/var/lib/AccountsService/icons/anna2 644 dir=false
+rename missing ok
+remove ok
+  ROOT/one/var/lib/AccountsService/users/anna2 missing
+  ROOT/one/var/lib/AccountsService/icons/anna2 missing
+remove again ok
+load dirname read ROOT/one/var/lib/AccountsService/users/dirname: is a directory
+remove dir remove ROOT/one/var/lib/AccountsService/users/dirname: directory not empty
+save anna3 ok
+rename onto dir rename ROOT/one/var/lib/AccountsService/users/anna3 ROOT/one/var/lib/AccountsService/users/dirname: file exists
+save slash createtemp .a/b.: pattern contains path separator
+load a/b ""
+load long bufio.Scanner: token too long
+save blocked mkdir ROOT/two/var/lib/AccountsService: not a directory
+icon blocked mkdir ROOT/two/var/lib/AccountsService: not a directory
+load anna open ROOT/two/var/lib/AccountsService/users/anna: not a directory
+rename blocked rename ROOT/two/var/lib/AccountsService/users/anna ROOT/two/var/lib/AccountsService/users/b: not a directory
+remove blocked remove ROOT/two/var/lib/AccountsService/users/anna: not a directory

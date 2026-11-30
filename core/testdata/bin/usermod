@@ -1,0 +1,5 @@
+#!/bin/sh
+printf "%s" "usermod" >> "$ACCOUNTS_LOG"
+for a in "$@"; do printf "|%s" "$a" >> "$ACCOUNTS_LOG"; done
+echo >> "$ACCOUNTS_LOG"
+case "$*" in *fail*) echo "usermod: user fail is busy" >&2; echo "  stdout too  "; exit 6;; esac

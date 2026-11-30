@@ -1,0 +1,4 @@
+sudo:x:27:carl,,zed
+admin:x:28:bea
+wheel:x:10
+# wheel:x:10:dan

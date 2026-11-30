@@ -1,0 +1,477 @@
+package sinty.accounts
+
+import linux
+import std.bytes
+import std.env
+import std.format
+import std.fs
+import std.text
+import texts
+
+fn configured(name String) String {
+    const read = env.Get(name) else {
+        return ""
+    }
+    match read {
+        None: ""
+        Some(value): text.Copy(value)
+    }
+}
+
+fn scratch() String {
+    const given = configured("TMPDIR")
+    if given == "" return "/tmp"
+    given
+}
+
+fn testdata() String {
+    const given = configured("ACCOUNTS_TESTDATA")
+    if given != "" return given
+    "testdata"
+}
+
+fn expected(name String) String {
+    const read = fs.ReadTextSync(testdata() + "/" + name, 16777216) else {
+        panic("the reference " + name + " cannot be read")
+    }
+    read
+}
+
+fn staged(name String, out String) void {
+    const stage = configured("ACCOUNTS_STAGE")
+    if stage == "" return
+    // The copy is only there to look at when the comparison fails.
+    discard fs.WriteTextAtomic(stage + "/" + name, out, 16777216)
+}
+
+fn repeated(piece String, count u64) String {
+    var out = ""
+    var index u64 = 0
+    while index < count {
+        out += piece
+        index += 1
+    }
+    out
+}
+
+fn quotedList(values texts.List) String {
+    var out = "["
+    var index = 0
+    while index < values.Len() {
+        if index > 0 {
+            out += " "
+        }
+        out += texts.Quoted(values.At(index))
+        index += 1
+    }
+    out + "]"
+}
+
+fn boolText(value bool) String {
+    if value return "true"
+    "false"
+}
+
+fn octal(value u32) String {
+    if value == 0 return "0"
+    var out = ""
+    var rest = value
+    while rest > 0 {
+        out = format.U32(rest % 8) + out
+        rest = rest / 8
+    }
+    out
+}
+
+fn shownRecord(index i32, record Record) String {
+    var out = format.I32(index) + " groups=" + quotedList(record.Groups()) +
+        "\n"
+    const groups = record.Groups()
+    var group = 0
+    while group < groups.Len() {
+        const name = groups.At(group)
+        const keys = record.Keys(name)
+        var key = 0
+        while key < keys.Len() {
+            const keyName = keys.At(key)
+            out += "  " + texts.Quoted(name) + " " + texts.Quoted(keyName) +
+                " = " + texts.Quoted(record.Get(name, keyName)) + "\n"
+            key += 1
+        }
+        group += 1
+    }
+    out
+}
+
+fn keyfileCase(index i32, content String) String {
+    const parsed = ParseRecord(content)
+    var record = match parsed {
+        Err(reason): {
+            return format.I32(index) + " error " + reason + "\n"
+        }
+        Ok(read): read
+    }
+    const small = text.ByteLen(content) < 100000
+    var out = shownRecord(index, record)
+    if small {
+        out += "  text " + texts.Quoted(record.Text()) + "\n"
+    }
+    record.Delete(UserGroup(), "Drop")
+    record.Delete("Never", "x")
+    record.Set("Extra.Group", "k", "v\\x\ny")
+    out += "  has=" + boolText(record.Has(UserGroup(), "Drop")) + " " +
+        boolText(record.Has("Extra.Group", "k")) + "\n"
+    if small {
+        out += "  edited " + texts.Quoted(record.Text()) + "\n"
+    }
+    out
+}
+
+test "key files read and write as the reference does" {
+    const path = testdata() + "/keyfiles.txt"
+    const content = fs.ReadTextSync(path, 1048576) else {
+        panic("the key files cannot be read")
+    }
+    const body = texts.Slice(content, 0, text.ByteLen(content) - 1)
+    const marked = texts.Replace(body, "\n=====\n", texts.FromCode(30))
+    var cases = texts.Split(marked, 30)
+    cases.Append("[User]\nk=" + repeated("a", 1048573) + "\n")
+    cases.Append("[User]\nk=" + repeated("a", 1048574) + "\n")
+    cases.Append("[User]\nk=" + repeated("a", 1048574))
+    var out = ""
+    var index = 0
+    while index < cases.Len() {
+        out += keyfileCase(index, cases.At(index))
+        index += 1
+    }
+    staged("keyfiles.out", out)
+    expect(out == expected("keyfiles.expected"))
+}
+
+fn agingText(user User) String {
+    var out = "["
+    var index = 0
+    while index < 6 {
+        if index > 0 {
+            out += " "
+        }
+        out += format.I64(user.AgingAt(index))
+        index += 1
+    }
+    out + "]"
+}
+
+fn userLine(user User, database Database) String {
+    "user " + texts.Quoted(user.Name) + " " + format.U32(user.UID) + " " +
+        format.U32(user.GID) + " " + texts.Quoted(user.RealName) + " " +
+        texts.Quoted(user.Home) + " " + texts.Quoted(user.Shell) + " " +
+        texts.Quoted(user.Hash) + " admin=" + boolText(user.Admin) +
+        " aging=" + agingText(user) + " locked=" + boolText(user.Locked()) +
+        " mode=" + format.I32(user.PasswordMode()) + " human=" +
+        boolText(user.Human(database.UIDMin, database.UIDMax)) + "\n"
+}
+
+fn described(root String) String {
+    const database = NewDatabase(root)
+    var out = "min=" + format.U32(database.UIDMin) + " max=" +
+        format.U32(database.UIDMax) + " admin=" + database.AdminGroup() + "\n"
+    const loaded = database.Load()
+    const all = match loaded {
+        Err(reason): {
+            return out + "error " + texts.Replace(reason, root, "ROOT") + "\n"
+        }
+        Ok(users): users
+    }
+    var index = 0
+    while index < all.Len() {
+        out += userLine(all.At(index), database)
+        index += 1
+    }
+    const humans = all.Humans(database.UIDMin, database.UIDMax)
+    var names = texts.NewList()
+    index = 0
+    while index < humans.Len() {
+        names.Append(text.Copy(humans.At(index).Name))
+        index += 1
+    }
+    out + "humans " + texts.Join(names, " ") + "\n"
+}
+
+fn written(root String, name String, file String, body String) void {
+    const dir = root + "/" + name + "/etc"
+    // The directory may be there already; writing into it tells.
+    discard fs.CreateDirectory(root + "/" + name)
+    // The directory may be there already; writing into it tells.
+    discard fs.CreateDirectory(dir)
+    fs.WriteTextAtomic(dir + "/" + file, body, 16777216) else {
+        panic("cannot write " + file)
+    }
+}
+
+fn generatedCases(root String) void {
+    const passwd = "anna:x:1000:1000:Anna:/home/anna:/bin/bash\n"
+    written(root, "longline", "passwd", passwd)
+    written(root, "longline", "login.defs", "UID_MIN 900\n" +
+        repeated("#", 65535) + "\nUID_MAX 950\n" + repeated("#", 65536) +
+        "\nUID_MIN 1\n")
+    written(root, "longline", "group", "wheel:x:10:" + repeated("a", 1048575) +
+        "\n")
+    written(root, "toolong", "passwd", passwd + repeated("x", 1048576) + "\n")
+    written(root, "shadowlong", "passwd", passwd)
+    written(root, "shadowlong", "shadow", repeated("y", 1048576))
+}
+
+fn namesReport() String {
+    var out = ""
+    const names = texts.Fields(
+        "anna a_b x1 build$ a.b-c - -x 1x Anna - - a/b - - x$y _ a$$ é a. $"
+    )
+    var index = 0
+    while index < names.Len() {
+        var name = text.Copy(names.At(index))
+        if index == 5 {
+            name = ""
+        }
+        if index == 9 {
+            name = "a b"
+        }
+        if index == 10 {
+            name = "a:b"
+        }
+        if index == 12 {
+            name = repeated("a", 32)
+        }
+        if index == 13 {
+            name = repeated("a", 33)
+        }
+        out += "name " + texts.Quoted(name) + " " + boolText(ValidName(name)) +
+            "\n"
+        index += 1
+    }
+    out
+}
+
+fn validityReport() String {
+    var out = ""
+    var reals = texts.NewList()
+    reals.Append("Anna Rossi")
+    reals.Append("a:b")
+    reals.Append("a,b")
+    reals.Append("a\nb")
+    reals.Append("a=b")
+    reals.Append(repeated("r", 256))
+    reals.Append(repeated("r", 257))
+    reals.Append("")
+    var index = 0
+    while index < reals.Len() {
+        out += "real " + texts.Quoted(reals.At(index)) + " " +
+            boolText(ValidRealName(reals.At(index))) + "\n"
+        index += 1
+    }
+    var hashes = texts.NewList()
+    hashes.Append("$6$x")
+    hashes.Append("a:b")
+    hashes.Append("a\nb")
+    hashes.Append(repeated("h", 512))
+    hashes.Append(repeated("h", 513))
+    index = 0
+    while index < hashes.Len() {
+        out += "hash " + texts.Quoted(hashes.At(index)) + " " +
+            boolText(ValidHash(hashes.At(index))) + "\n"
+        index += 1
+    }
+    out
+}
+
+fn outcome(what String, result Result<void, String>) String {
+    match result {
+        Ok: what + " ok\n"
+        Err(reason): what + " " + texts.Quoted(reason) + "\n"
+    }
+}
+
+fn absolute(path String) String {
+    if text.StartsWith(path, "/") return text.Copy(path)
+    const here = linux.ResolvePath(".") else {
+        panic("no working directory")
+    }
+    here + "/" + path
+}
+
+fn toolsReport(root String) String {
+    linux.SetEnvironment("PATH", absolute(testdata() + "/bin")) else {
+        panic("cannot set PATH")
+    }
+    const log = root + "/tools.log"
+    linux.SetEnvironment("ACCOUNTS_LOG", log) else {
+        panic("cannot set the log")
+    }
+    const tools = Tools { DB = NewDatabase(testdata() + "/users/tricky") }
+    var out = outcome("create", tools.Create("anna", "Anna", true))
+    out += outcome("create", tools.Create("-rf", "", false))
+    out += outcome("create", tools.Create("ok", "a:b", false))
+    out += outcome("create", tools.Create("Ünï", "", false))
+    out += outcome("create", tools.Create("tab\tname", "", false))
+    out += outcome("create", tools.Create("plain", "", false))
+    out += outcome("delete", tools.Delete("anna", true))
+    out += outcome("delete", tools.Delete("anna", false))
+    out += outcome("rename", tools.Rename("anna", "bad name"))
+    out += outcome("rename", tools.Rename("anna", "anna2"))
+    out += outcome("realname", tools.SetRealName("fail", "Fail"))
+    out += outcome("realname", tools.SetRealName("anna", "a,b"))
+    out += outcome("shell", tools.SetShell("anna", "bin/sh"))
+    out += outcome("shell", tools.SetShell("anna", "/bin/zsh"))
+    out += outcome("home", tools.SetHome("anna", "/x:y"))
+    out += outcome("home", tools.SetHome("anna", "/home/new"))
+    out += outcome("admin", tools.SetAdmin("anna", true))
+    out += outcome("admin", tools.SetAdmin("anna", false))
+    out += outcome("hash", tools.SetHash("anna", "a:b"))
+    out += outcome("hash", tools.SetHash("anna", "$6$x"))
+    out += outcome("lock", tools.SetLocked("anna", true))
+    out += outcome("lock", tools.SetLocked("anna", false))
+    out += outcome("expire", tools.ExpireNow("anna"))
+    const logged = fs.ReadTextSync(log, 1048576) else {
+        panic("no tool log")
+    }
+    out + logged
+}
+
+test "the user database and its tools act as the reference does" {
+    const root = fs.CreateTempDirectory(scratch(), "accounts-") else {
+        panic("no scratch directory")
+    }
+    generatedCases(root)
+    var out = ""
+    const cases = texts.Fields("basic nopasswd noshadow shadowdir tricky")
+    var index = 0
+    while index < cases.Len() {
+        out += "== " + cases.At(index) + "\n"
+        out += described(testdata() + "/users/" + cases.At(index))
+        index += 1
+    }
+    const made = texts.Fields("longline toolong shadowlong absent")
+    index = 0
+    while index < made.Len() {
+        out += "== " + made.At(index) + "\n"
+        out += described(root + "/" + made.At(index))
+        index += 1
+    }
+    out += namesReport() + validityReport() + toolsReport(root)
+    staged("users.out", out)
+    expect(out == expected("users.expected"))
+    // What is left in the scratch directory does not change the outcome.
+    discard fs.RemoveTree(root, 1000, 10)
+}
+
+fn modeLine(root String, path String) String {
+    const status = linux.Status(path) else {
+        return "  " + texts.Replace(path, root, "ROOT") + " missing\n"
+    }
+    "  " + texts.Replace(path, root, "ROOT") + " " + octal(status.Mode & 511) +
+        " dir=" + boolText(status.IsDirectory()) + "\n"
+}
+
+fn loadLine(root String, store Store, name String) String {
+    const loaded = store.Load(name)
+    match loaded {
+        Err(reason): {
+            "load " + name + " " + texts.Replace(reason, root, "ROOT") + "\n"
+        }
+        Ok(record): "load " + name + " " + texts.Quoted(record.Text()) + "\n"
+    }
+}
+
+fn stepLine(root String, what String, result Result<void, String>) String {
+    match result {
+        Ok: what + " ok\n"
+        Err(reason): what + " " + texts.Replace(reason, root, "ROOT") + "\n"
+    }
+}
+
+fn iconLine(root String, store Store) String {
+    const installed = store.InstallIcon("anna", bytes.FromText("png"))
+    match installed {
+        Ok(path): "icon " + texts.Replace(path, root, "ROOT") + " ok\n"
+        Err(reason): "icon  " + texts.Replace(reason, root, "ROOT") + "\n"
+    }
+}
+
+fn blockedReport(root String, record Record) String {
+    const other = NewStore(root + "/two")
+    // The directory may be there already; writing into it tells.
+    discard fs.CreateDirectory(root + "/two")
+    // The directory may be there already; writing into it tells.
+    discard fs.CreateDirectory(root + "/two/var")
+    // The directory may be there already; writing into it tells.
+    discard fs.CreateDirectory(root + "/two/var/lib")
+    fs.WriteTextAtomic(root + "/two/var/lib/AccountsService", "x", 16) else {
+        panic("cannot block the store")
+    }
+    var out = stepLine(root, "save blocked", other.Save("anna", record))
+    const icon = other.InstallIcon("anna", bytes.FromText("png"))
+    match icon {
+        Ok(path): {
+            out += "icon blocked ok\n"
+        }
+        Err(reason): {
+            out += "icon blocked " + texts.Replace(reason, root, "ROOT") + "\n"
+        }
+    }
+    out += loadLine(root, other, "anna")
+    out += stepLine(root, "rename blocked", other.Rename("anna", "b"))
+    out + stepLine(root, "remove blocked", other.Remove("anna"))
+}
+
+test "the store keeps files as the reference does" {
+    const root = fs.CreateTempDirectory(scratch(), "accounts-") else {
+        panic("no scratch directory")
+    }
+    // The directory may be there already; writing into it tells.
+    discard fs.CreateDirectory(root + "/one")
+    const store = NewStore(root + "/one")
+    var out = loadLine(root, store, "anna")
+    var record = NewRecord()
+    record.Set(UserGroup(), "Email", "a@b.c")
+    record.Set(UserGroup(), "Hint", "x\ny")
+    out += stepLine(root, "save", store.Save("anna", record))
+    out += modeLine(root, store.Dir)
+    out += modeLine(root, store.Dir + "/anna")
+    out += loadLine(root, store, "anna")
+    out += iconLine(root, store)
+    out += modeLine(root, store.Icons)
+    out += modeLine(root, store.IconPath("anna"))
+    const icon = fs.ReadTextSync(store.IconPath("anna"), 16) else {
+        panic("no icon")
+    }
+    out += "  icon " + texts.Quoted(icon) + "\n"
+    out += stepLine(root, "rename", store.Rename("anna", "anna2"))
+    out += modeLine(root, store.Dir + "/anna")
+    out += modeLine(root, store.Dir + "/anna2")
+    out += modeLine(root, store.IconPath("anna2"))
+    out += stepLine(root, "rename missing", store.Rename("nobody", "somebody"))
+    out += stepLine(root, "remove", store.Remove("anna2"))
+    out += modeLine(root, store.Dir + "/anna2")
+    out += modeLine(root, store.IconPath("anna2"))
+    out += stepLine(root, "remove again", store.Remove("anna2"))
+    // The directory may be there already; writing into it tells.
+    discard fs.CreateDirectory(store.Dir + "/dirname")
+    fs.WriteTextAtomic(store.Dir + "/dirname/inside", "x", 16) else {
+        panic("cannot fill the directory")
+    }
+    out += loadLine(root, store, "dirname")
+    out += stepLine(root, "remove dir", store.Remove("dirname"))
+    out += stepLine(root, "save anna3", store.Save("anna3", record))
+    out += stepLine(root, "rename onto dir", store.Rename("anna3", "dirname"))
+    out += stepLine(root, "save slash", store.Save("a/b", record))
+    out += loadLine(root, store, "a/b")
+    fs.WriteTextAtomic(store.Dir + "/long", "[User]\nk=" +
+        repeated("z", 1048576) + "\n", 16777216) else {
+        panic("cannot write the long record")
+    }
+    out += loadLine(root, store, "long")
+    out += blockedReport(root, record)
+    staged("store.out", out)
+    expect(out == expected("store.expected"))
+    // What is left in the scratch directory does not change the outcome.
+    discard fs.RemoveTree(root, 1000, 10)
+}

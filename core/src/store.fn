@@ -1,0 +1,547 @@
+package sinty.accounts
+
+import linux
+import std.bytes
+import std.format
+import std.text
+import texts
+
+// Names the group of a record that holds the settings of the user.
+fn UserGroup() String {
+    "User"
+}
+
+// The settings of one user in groups of keys, as a key file under
+// /var/lib/AccountsService/users holds them.
+struct Record {
+    // Lists every group a value was ever set in, emptied ones too.
+    groups texts.List
+    owners texts.List
+    keys texts.List
+    values texts.List
+
+    fn at(self, group String, key String) i32 {
+        var index = 0
+        while index < self.keys.Len() {
+            const found = self.keys.Is(index, key) &&
+                self.owners.Is(index, group)
+            if found return index
+            index += 1
+        }
+        - 1
+    }
+
+    // Returns the value of a key, or nothing.
+    fn Get(self, group String, key String) String {
+        const index = self.at(group, key)
+        if index < 0 return ""
+        text.Copy(self.values.At(index))
+    }
+
+    // Reports whether a key has a value.
+    fn Has(self, group String, key String) bool {
+        self.at(group, key) >= 0
+    }
+
+    // Sets the value of a key.
+    fn Set(&self, group String, key String, value String) void {
+        if !self.groups.Contains(group) {
+            self.groups.Append(text.Copy(group))
+        }
+        const index = self.at(group, key)
+        if index >= 0 {
+            self.values.Set(index, text.Copy(value))
+            return
+        }
+        self.owners.Append(text.Copy(group))
+        self.keys.Append(text.Copy(key))
+        self.values.Append(text.Copy(value))
+    }
+
+    // Removes a key.
+    fn Delete(&self, group String, key String) void {
+        const index = self.at(group, key)
+        if index < 0 return
+        self.owners = self.owners.WithoutAt(index)
+        self.keys = self.keys.WithoutAt(index)
+        self.values = self.values.WithoutAt(index)
+    }
+
+    // Lists the keys of a group, sorted.
+    fn Keys(self, group String) texts.List {
+        var out = texts.NewList()
+        var index = 0
+        while index < self.keys.Len() {
+            if self.owners.Is(index, group) {
+                out.Append(text.Copy(self.keys.At(index)))
+            }
+            index += 1
+        }
+        out.Sorted()
+    }
+
+    // Lists the groups, sorted.
+    fn Groups(self) texts.List {
+        self.groups.Sorted()
+    }
+
+    // Writes the record as a key file: the user's group first, then the
+    // others sorted, with their keys sorted and a blank line between
+    // groups.
+    fn Text(self) String {
+        const sorted = self.Groups()
+        var groups = texts.NewList()
+        if sorted.Contains(UserGroup()) {
+            groups.Append(UserGroup())
+        }
+        var index = 0
+        while index < sorted.Len() {
+            if !sorted.Is(index, UserGroup()) {
+                groups.Append(text.Copy(sorted.At(index)))
+            }
+            index += 1
+        }
+        var out = ""
+        index = 0
+        while index < groups.Len() {
+            const group = groups.At(index)
+            const keys = self.Keys(group)
+            if keys.Len() > 0 {
+                if index > 0 {
+                    out += "\n"
+                }
+                out += "[" + group + "]\n"
+                out += self.lines(group, keys)
+            }
+            index += 1
+        }
+        out
+    }
+
+    fn lines(self, group String, keys texts.List) String {
+        var out = ""
+        var index = 0
+        while index < keys.Len() {
+            const key = keys.At(index)
+            out += key + "=" + escaped(self.Get(group, key)) + "\n"
+            index += 1
+        }
+        out
+    }
+}
+
+// Creates an empty record.
+fn NewRecord() Record {
+    Record {
+        groups = texts.NewList()
+        owners = texts.NewList()
+        keys = texts.NewList()
+        values = texts.NewList()
+    }
+}
+
+fn escaped(value String) String {
+    texts.Replace(texts.Replace(value, "\\", "\\\\"), "\n", "\\n")
+}
+
+fn unescaped(value String) String {
+    var out = ""
+    const size = text.ByteLen(value)
+    var start u64 = 0
+    var index u64 = 0
+    while index < size {
+        if texts.ByteAt(value, index) != 92 || index + 1 >= size {
+            index += 1
+            continue
+        }
+        out += texts.Slice(value, start, index)
+        const rune = texts.RuneAt(value, index + 1)
+        out += escapeOf(rune.Code, texts.Slice(value, index + 1,
+                index + 1 + rune.Width))
+        index += 1 + rune.Width
+        start = index
+    }
+    out + texts.Slice(value, start, size)
+}
+
+fn escapeOf(code u64, written String) String {
+    if code == 110 return "\n"
+    if code == 115 return " "
+    if code == 116 return "\t"
+    text.Copy(written)
+}
+
+// Splits text into lines as Go's bufio.Scanner reads them: without the
+// line end, a carriage return before it dropped. A line of a megabyte or
+// more is refused, as the daemon's scanner refuses it.
+fn scannedLines(content String) Result<texts.List, String> {
+    var out = texts.NewList()
+    const size = text.ByteLen(content)
+    var start u64 = 0
+    while start < size {
+        var end = start
+        while end < size && texts.ByteAt(content, end) != 10 {
+            end += 1
+        }
+        if end - start >= 1048576 {
+            return .Err("bufio.Scanner: token too long")
+        }
+        var cut = end
+        if cut > start && texts.ByteAt(content, cut - 1) == 13 {
+            cut -= 1
+        }
+        out.Append(texts.Slice(content, start, cut))
+        start = end + 1
+    }
+    .Ok(out)
+}
+
+// Reads a key file.
+fn ParseRecord(content String) Result<Record, String> {
+    const lines = scannedLines(content) else reason {
+        return .Err(reason)
+    }
+    var record = NewRecord()
+    var group = ""
+    var hasGroup = false
+    var index = 0
+    while index < lines.Len() {
+        const line = texts.TrimSpace(lines.At(index))
+        index += 1
+        if line == "" || text.StartsWith(line, "#") continue
+        const header = text.StartsWith(line, "[") && text.EndsWith(line, "]")
+        if header {
+            group = texts.Slice(line, 1, text.ByteLen(line) - 1)
+            hasGroup = group != ""
+            continue
+        }
+        const parts = texts.Cut(line, "=")
+        if !parts.Found || !hasGroup continue
+        const key = texts.TrimSpace(parts.Before)
+        record.Set(group, key, unescaped(texts.TrimSpace(parts.After)))
+    }
+    .Ok(record)
+}
+
+// Where the settings and the icons of the users are kept.
+struct Store {
+    // Names the directory of the key files.
+    Dir String
+    // Names the directory of the icons.
+    Icons String
+
+    fn both(self) texts.List {
+        var out = texts.NewList()
+        out.Append(text.Copy(self.Dir))
+        out.Append(text.Copy(self.Icons))
+        out
+    }
+
+    // Returns the path of a user's icon.
+    fn IconPath(self, name String) String {
+        joined(self.Icons, name)
+    }
+
+    // Reads a user's settings; a user with none has an empty record.
+    fn Load(self, name String) Result<Record, String> {
+        const read = readFile(joined(self.Dir, name))
+        match read {
+            Err(why): {
+                if why.absent return .Ok(NewRecord())
+                .Err(text.Copy(why.reason))
+            }
+            Ok(data): ParseRecord(texts.Lossy(data))
+        }
+    }
+
+    // Writes a user's settings so a reader sees the old ones or the new.
+    fn Save(self, name String, record Record) Result<void, String> {
+        makeAll(self.Dir, 448) else reason {
+            return .Err(reason)
+        }
+        const content = bytes.FromText(record.Text())
+        const placed = place(self.Dir, name, content, 384, true) else reason {
+            return .Err(reason)
+        }
+        .Ok
+    }
+
+    // Moves a user's settings and icon to a new name.
+    fn Rename(self, old String, name String) Result<void, String> {
+        const dirs = self.both()
+        var index = 0
+        while index < 2 {
+            const dir = dirs.At(index)
+            index += 1
+            const from = joined(dir, old)
+            const to = joined(dir, name)
+            const code = renamed(from, to)
+            if code != 0 && code != 2 {
+                return .Err(renameError(from, to, code))
+            }
+        }
+        .Ok
+    }
+
+    // Removes a user's settings and icon.
+    fn Remove(self, name String) Result<void, String> {
+        const dirs = self.both()
+        var index = 0
+        while index < 2 {
+            const path = joined(dirs.At(index), name)
+            index += 1
+            removeQuietly(path) else reason {
+                return .Err(reason)
+            }
+        }
+        .Ok
+    }
+
+    // Installs the bytes of an icon for a user and returns its path.
+    fn InstallIcon(self, name String, data bytes.Bytes) Result<String, String> {
+        makeAll(self.Icons, 493) else reason {
+            return .Err(reason)
+        }
+        place(self.Icons, name, data, 420, false)
+    }
+}
+
+// Creates the store under a root directory.
+fn NewStore(root String) Store {
+    const base = joined(root, "var/lib/AccountsService")
+    Store { Dir = joined(base, "users") Icons = joined(base, "icons") }
+}
+
+// Removes a file; one that is not there is not an error.
+fn removeQuietly(path String) Result<void, String> {
+    const removed = linux.RemovePath(path)
+    match removed {
+        Ok: .Ok
+        Err(error): {
+            if linux.ErrorNumber(error) == 2 return .Ok
+            .Err(pathError("remove", path, error))
+        }
+    }
+}
+
+// Writes bytes beside their place and moves them there, so a reader sees
+// the old file or the new one; returns where they went.
+fn place(
+    dir String,
+    name String,
+    data bytes.Bytes,
+    mode u32,
+    flush bool
+) Result<String, String> {
+    const scratch = writeScratch(dir, name, data, mode, flush) else reason {
+        return .Err(reason)
+    }
+    const path = joined(dir, name)
+    moveInto(scratch, path) else reason {
+        return .Err(reason)
+    }
+    .Ok(path)
+}
+
+fn moveInto(scratch String, path String) Result<void, String> {
+    const code = renamed(scratch, path)
+    if code == 0 return .Ok
+    // The scratch file is litter once it cannot be moved.
+    discard linux.RemovePath(scratch)
+    .Err(renameError(scratch, path, code))
+}
+
+fn renameError(from String, to String, code i32) String {
+    "rename " + from + " " + to + ": " + linux.ErrorText(code)
+}
+
+// Renames as Go's os.Rename does and returns the errno value, 0 when it
+// worked: a directory already at the new path is refused, unless the old
+// path is that same directory.
+fn renamed(from String, to String) i32 {
+    const there = linux.LinkStatus(to)
+    match there {
+        Ok(target): {
+            if target.IsDirectory() {
+                const source = linux.LinkStatus(from) else error {
+                    return linux.ErrorNumber(error)
+                }
+                const same = from != to && !source.IsSymbolicLink() &&
+                    linux.SameFile(from, to)
+                if !same return 17
+            }
+        }
+        Err(error): {}
+    }
+    const moved = linux.Rename(from, to)
+    match moved {
+        Ok: 0
+        Err(error): linux.ErrorNumber(error)
+    }
+}
+
+// Creates a directory and the ones above it, as Go's os.MkdirAll does.
+fn makeAll(path String, mode u32) Result<void, String> {
+    const status = linux.Status(path)
+    match status {
+        Ok(found): {
+            if found.IsDirectory() return .Ok
+            return .Err("mkdir " + path + ": not a directory")
+        }
+        Err(error): {}
+    }
+    var end = text.ByteLen(path)
+    while end > 0 && texts.ByteAt(path, end - 1) == 47 {
+        end -= 1
+    }
+    while end > 0 && texts.ByteAt(path, end - 1) != 47 {
+        end -= 1
+    }
+    if end > 1 {
+        makeAll(texts.Slice(path, 0, end - 1), mode) else reason {
+            return .Err(reason)
+        }
+    }
+    const made = linux.MakeDirectory(path, mode)
+    match made {
+        Ok: .Ok
+        Err(error): {
+            const there = linux.LinkStatus(path)
+            match there {
+                Ok(found): {
+                    if found.IsDirectory() return .Ok
+                }
+                Err(other): {}
+            }
+            .Err(pathError("mkdir", path, error))
+        }
+    }
+}
+
+fn randomDigits() String {
+    const drawn = bytes.Random(4) else {
+        return format.U64(linux.MonotonicMicroseconds() % 4294967296)
+    }
+    var value u64 = 0
+    var index u64 = 0
+    while index < 4 {
+        const part = drawn.At(index) else {
+            return "0"
+        }
+        value = value * 256 + part
+        index += 1
+    }
+    format.U64(value)
+}
+
+// Writes bytes into a new file beside where they go, as Go's
+// os.CreateTemp names it, and returns its path.
+fn writeScratch(
+    dir String,
+    name String,
+    data bytes.Bytes,
+    mode u32,
+    flush bool
+) Result<String, String> {
+    const pattern = "." + name + "."
+    if text.Contains(pattern, "/") {
+        return .Err("createtemp " + pattern +
+            ": pattern contains path separator")
+    }
+    const created = createScratch(joined(dir, pattern)) else reason {
+        return .Err(reason)
+    }
+    const path = text.Copy(created.path)
+    const kept = fillScratch(created.descriptor, path, data, mode, flush)
+    match kept {
+        Ok: .Ok(path)
+        Err(reason): {
+            // The scratch file is litter once it cannot be finished.
+            discard linux.RemovePath(path)
+            .Err(reason)
+        }
+    }
+}
+
+struct scratchFile {
+    path String
+    descriptor i32
+}
+
+fn createScratch(prefix String) Result<scratchFile, String> {
+    var tries = 0
+    while tries < 10000 {
+        const path = prefix + randomDigits()
+        const created = linux.CreateNew(path, 384)
+        match created {
+            Ok(descriptor): {
+                return .Ok(scratchFile { path = path descriptor = descriptor })
+            }
+            Err(error): {
+                if linux.ErrorNumber(error) != 17 {
+                    return .Err(pathError("open", path, error))
+                }
+            }
+        }
+        tries += 1
+    }
+    .Err("createtemp " + prefix + "*: file already exists")
+}
+
+fn fillScratch(
+    descriptor i32,
+    path String,
+    data bytes.Bytes,
+    mode u32,
+    flush bool
+) Result<void, String> {
+    const written = writeEvery(descriptor, path, data)
+    match written {
+        Ok: {}
+        Err(reason): {
+            linux.CloseDescriptor(descriptor)
+            return .Err(reason)
+        }
+    }
+    const steps = finishScratch(descriptor, path, mode, flush)
+    linux.CloseDescriptor(descriptor)
+    steps
+}
+
+fn finishScratch(
+    descriptor i32,
+    path String,
+    mode u32,
+    flush bool
+) Result<void, String> {
+    linux.ChangeDescriptorMode(descriptor, mode) else error {
+        return .Err(pathError("chmod", path, error))
+    }
+    if !flush return .Ok
+    linux.SyncDescriptor(descriptor) else error {
+        return .Err(pathError("sync", path, error))
+    }
+    .Ok
+}
+
+fn writeEvery(
+    descriptor i32,
+    path String,
+    data bytes.Bytes
+) Result<void, String> {
+    const size = data.Len() else {
+        return .Ok
+    }
+    var offset u64 = 0
+    while offset < size {
+        const rest = data.Slice(offset, size) else {
+            return .Err("write " + path + ": invalid argument")
+        }
+        const put = linux.WriteSome(descriptor, rest) else error {
+            return .Err(pathError("write", path, error))
+        }
+        if put == 0 return .Err("write " + path + ": short write")
+        offset += put
+    }
+    .Ok
+}

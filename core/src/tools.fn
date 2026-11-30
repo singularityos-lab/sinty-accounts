@@ -1,0 +1,150 @@
+package sinty.accounts
+
+import linux
+import std.text
+import texts
+
+// Runs the shadow tools that change the user database, found in PATH.
+struct Tools {
+    // Holds the database the administrator group is read from.
+    DB Database
+
+    // Runs a tool and words its failure as Go's exec does: what it printed,
+    // or how it ended when it printed nothing.
+    fn run(self, name String, arguments texts.List) Result<void, String> {
+        const path = linux.FindProgram(name)
+        if path == "" {
+            return .Err(name + ": exec: \"" + name +
+                "\": executable file not found in $PATH")
+        }
+        var vector = name + "\0"
+        var index = 0
+        while index < arguments.Len() {
+            vector += arguments.At(index) + "\0"
+            index += 1
+        }
+        const ended = linux.RunTool(linux.NewTool(path, vector)) else error {
+            return .Err(name + ": fork/exec " + path + ": " +
+                linux.ErrorText(linux.ErrorNumber(error)))
+        }
+        if ended.Succeeded() return .Ok
+        const message = texts.TrimSpace(ended.Output)
+        if message != "" return .Err(name + ": " + message)
+        .Err(name + ": " + ended.Text())
+    }
+
+    // Creates an account with a home, a bash shell, an optional full name
+    // and, for an administrator, the administrator group.
+    fn Create(
+        self,
+        name String,
+        realName String,
+        admin bool
+    ) Result<void, String> {
+        if !ValidName(name) return .Err("invalid user name " + quotedGo(name))
+        if !ValidRealName(realName) return .Err("invalid full name")
+        var arguments = words("-m -s /bin/bash")
+        if realName != "" {
+            arguments.Append("-c")
+            arguments.Append(text.Copy(realName))
+        }
+        if admin {
+            arguments.Append("-G")
+            arguments.Append(self.DB.AdminGroup())
+        }
+        arguments.Append("--")
+        arguments.Append(text.Copy(name))
+        self.run("useradd", arguments)
+    }
+
+    // Deletes an account, with its files when asked.
+    fn Delete(self, name String, removeFiles bool) Result<void, String> {
+        var arguments = texts.NewList()
+        if removeFiles {
+            arguments.Append("-r")
+        }
+        arguments.Append("--")
+        arguments.Append(text.Copy(name))
+        self.run("userdel", arguments)
+    }
+
+    // Gives an account a new login name.
+    fn Rename(self, old String, name String) Result<void, String> {
+        if !ValidName(name) return .Err("invalid user name " + quotedGo(name))
+        self.run("usermod", ending("-l", name, old))
+    }
+
+    // Sets the full name of an account.
+    fn SetRealName(self, name String, realName String) Result<void, String> {
+        if !ValidRealName(realName) return .Err("invalid full name")
+        self.run("usermod", ending("-c", realName, name))
+    }
+
+    // Sets the login shell of an account.
+    fn SetShell(self, name String, shell String) Result<void, String> {
+        if !text.StartsWith(shell, "/") || anyOf(shell, ":\n") {
+            return .Err("invalid shell")
+        }
+        self.run("usermod", ending("-s", shell, name))
+    }
+
+    // Moves the home directory of an account.
+    fn SetHome(self, name String, home String) Result<void, String> {
+        if !text.StartsWith(home, "/") || anyOf(home, ":\n") {
+            return .Err("invalid home directory")
+        }
+        self.run("usermod", ending("-m -d", home, name))
+    }
+
+    // Adds an account to the administrator group or takes it out.
+    fn SetAdmin(self, name String, admin bool) Result<void, String> {
+        const group = self.DB.AdminGroup()
+        if admin return self.run("usermod", ending("-a -G", group, name))
+        var arguments = words("-d")
+        arguments.Append(text.Copy(name))
+        arguments.Append(text.Copy(group))
+        self.run("gpasswd", arguments)
+    }
+
+    // Sets the password hash of an account.
+    fn SetHash(self, name String, hash String) Result<void, String> {
+        if !ValidHash(hash) return .Err("invalid password hash")
+        self.run("usermod", ending("-p", hash, name))
+    }
+
+    // Locks or unlocks the password of an account.
+    fn SetLocked(self, name String, locked bool) Result<void, String> {
+        var flag = "-U"
+        if locked {
+            flag = "-L"
+        }
+        var arguments = words(flag + " --")
+        arguments.Append(text.Copy(name))
+        self.run("usermod", arguments)
+    }
+
+    // Makes an account change its password at the next login.
+    fn ExpireNow(self, name String) Result<void, String> {
+        var arguments = words("-d 0 --")
+        arguments.Append(text.Copy(name))
+        self.run("chage", arguments)
+    }
+}
+
+fn words(value String) texts.List {
+    texts.Fields(value)
+}
+
+// Makes the arguments of some flags, a value, `--` and an account name.
+fn ending(flags String, value String, name String) texts.List {
+    var out = words(flags)
+    out.Append(text.Copy(value))
+    out.Append("--")
+    out.Append(text.Copy(name))
+    out
+}
+
+// Quotes a text as Go's %q does.
+fn quotedGo(value String) String {
+    texts.Quoted(value)
+}

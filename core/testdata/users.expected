@@ -1,0 +1,110 @@
+== basic
+min=1000 max=60000 admin=wheel
+user "root" 0 0 "root" "/root" "/bin/sh" "*" admin=true aging=[19000 0 99999 7 -1 -1] locked=false mode=0 human=false
+user "anna" 1000 1000 "Anna Rossi" "/home/anna" "/bin/bash" "$6$salt$hash" admin=true aging=[19500 0 99999 7 -1 -1] locked=false mode=0 human=true
+user "bot" 1001 1001 "" "/home/bot" "/bin/false" "!" admin=false aging=[19500 -1 -1 -1 -1 -1] locked=true mode=2 human=false
+user "nobody" 65534 65534 "nobody" "/" "/usr/sbin/nologin" "x" admin=false aging=[0 0 0 0 0 0] locked=false mode=0 human=false
+humans anna
+== nopasswd
+min=1000 max=60000 admin=wheel
+error read passwd: open ROOT/etc/passwd: no such file or directory
+== noshadow
+min=1000 max=1000 admin=admin
+user "anna" 1000 1000 "Anna" "/home/anna" "/bin/bash" "x" admin=true aging=[0 0 0 0 0 0] locked=false mode=0 human=true
+humans anna
+== shadowdir
+min=1000 max=60000 admin=wheel
+error read shadow: read ROOT/etc/shadow: is a directory
+== tricky
+min=500 max=2000 admin=wheel
+user "dan" 999 999 "" "/home/dan" "/sbin/nologin/" "" admin=false aging=[-1 -1 -1 -1 -1 -1] locked=false mode=2 human=false
+user "fay" 1002 1002 "Fay" "/home/fay" "nologin" "x" admin=false aging=[0 0 0 0 0 0] locked=false mode=0 human=false
+user "extra" 1003 1003 "Extra" "/home/extra" "/bin/bash" "x" admin=false aging=[0 0 0 0 0 0] locked=false mode=0 human=true
+user "bea" 1500 1500 "Bea" "/home/bea" "/usr/bin/fish" "!!" admin=true aging=[-1 -1 -1 -1 -1 -1] locked=true mode=2 human=true
+user "carl" 1500 1500 "Carl" "/home/carl" "" "$y" admin=true aging=[-1 -1 -1 -1 -1 -1] locked=false mode=0 human=true
+user "zed" 2000 2000 "Zed" "/home/zed" "/bin/zsh" "second" admin=true aging=[1 2 3 4 5 6] locked=false mode=0 human=true
+user "eve" 60001 1 "Eve" "/home/eve" "/bin/bash" "x" admin=false aging=[0 0 0 0 0 0] locked=false mode=0 human=false
+user "max" 4294967295 1 "Max" "/home/max" "/bin/sh" "x" admin=false aging=[0 0 0 0 0 0] locked=false mode=0 human=false
+humans extra bea carl zed
+== longline
+min=900 max=950 admin=wheel
+user "anna" 1000 1000 "Anna" "/home/anna" "/bin/bash" "x" admin=false aging=[0 0 0 0 0 0] locked=false mode=0 human=false
+humans 
+== toolong
+min=1000 max=60000 admin=wheel
+error read passwd: bufio.Scanner: token too long
+== shadowlong
+min=1000 max=60000 admin=wheel
+error read shadow: bufio.Scanner: token too long
+== absent
+min=1000 max=60000 admin=wheel
+error read passwd: open ROOT/etc/passwd: no such file or directory
+name "anna" true
+name "a_b" true
+name "x1" true
+name "build$" true
+name "a.b-c" true
+name "" false
+name "-x" false
+name "1x" false
+name "Anna" false
+name "a b" false
+name "a:b" false
+name "a/b" false
+name "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" true
+name "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" false
+name "x$y" false
+name "_" true
+name "a$$" false
+name "é" false
+name "a." true
+name "$" true
+real "Anna Rossi" true
+real "a:b" false
+real "a,b" false
+real "a\nb" false
+real "a=b" false
+real "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr" true
+real "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr" false
+real "" true
+hash "$6$x" true
+hash "a:b" false
+hash "a\nb" false
+hash "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh" true
+hash "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh" false
+create ok
+create "invalid user name \"-rf\""
+create "invalid full name"
+create "invalid user name \"Ünï\""
+create "invalid user name \"tab\\tname\""
+create ok
+delete "userdel: exit status 1"
+delete "userdel: exit status 1"
+rename "invalid user name \"bad name\""
+rename ok
+realname "usermod: usermod: user fail is busy\n  stdout too"
+realname "invalid full name"
+shell "invalid shell"
+shell ok
+home "invalid home directory"
+home ok
+admin ok
+admin "gpasswd: signal: killed"
+hash "invalid password hash"
+hash ok
+lock ok
+lock ok
+expire "chage: exec: \"chage\": executable file not found in $PATH"
+useradd|-m|-s|/bin/bash|-c|Anna|-G|wheel|--|anna
+useradd|-m|-s|/bin/bash|--|plain
+userdel|-r|--|anna
+userdel|--|anna
+usermod|-l|anna2|--|anna
+usermod|-c|Fail|--|fail
+usermod|-s|/bin/zsh|--|anna
+usermod|-m|-d|/home/new|--|anna
+usermod|-a|-G|wheel|--|anna
+gpasswd|-d|anna|wheel
+usermod|-p|$6$x|--|anna
+usermod|-L|--|anna
+usermod|-U|--|anna

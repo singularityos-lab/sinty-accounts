@@ -1,0 +1,625 @@
+package sinty.accounts
+
+import std.format
+import std.text
+import texts
+
+// One account of the user database.
+struct User {
+    // Holds the login name.
+    Name String
+    // Holds the user id.
+    UID u32
+    // Holds the primary group id.
+    GID u32
+    // Holds the full name: the first comma field of the comment.
+    RealName String
+    // Holds the home directory.
+    Home String
+    // Holds the login shell.
+    Shell String
+    // Holds the password hash, from the shadow file when it has the user.
+    Hash String
+    // Tells that the user is root or in an administrator group.
+    Admin bool
+    // Holds the six aging fields of the shadow file, from the day of the
+    // last change to the day the account expires, -1 where one is empty,
+    // all 0 when the shadow file lacks the user.
+    Aging texts.List
+
+    // Reports whether the password is locked.
+    fn Locked(self) bool {
+        text.StartsWith(self.Hash, "!")
+    }
+
+    // Tells how the user logs in: 2 with no password, 0 with one.
+    fn PasswordMode(self) i32 {
+        if self.Hash == "" return 2
+        var index u64 = 0
+        while index < text.ByteLen(self.Hash) {
+            if texts.ByteAt(self.Hash, index) != 33 return 0
+            index += 1
+        }
+        2
+    }
+
+    // Reports whether the account belongs to a person: an id in the range
+    // and a shell that lets one log in.
+    fn Human(self, low u32, high u32) bool {
+        if self.UID < low || self.UID > high return false
+        const shell = baseName(self.Shell)
+        shell != "nologin" && shell != "false"
+    }
+
+    // Returns an aging field, or 0 past the last.
+    fn AgingAt(self, index i32) i64 {
+        signedOr(self.Aging.At(index), 0)
+    }
+}
+
+// Returns the last part of a path as Go's filepath.Base does.
+fn baseName(path String) String {
+    if path == "" return "."
+    var end = text.ByteLen(path)
+    while end > 0 && texts.ByteAt(path, end - 1) == 47 {
+        end -= 1
+    }
+    if end == 0 return "/"
+    var start = end
+    while start > 0 && texts.ByteAt(path, start - 1) != 47 {
+        start -= 1
+    }
+    texts.Slice(path, start, end)
+}
+
+// Reads digits as Go's strconv.ParseUint does in base 10 up to a limit.
+fn unsignedOf(value String, limit u64) Result<u64, String> {
+    const size = text.ByteLen(value)
+    if size == 0 return .Err("invalid syntax")
+    var out u64 = 0
+    var index u64 = 0
+    while index < size {
+        const code = texts.ByteAt(value, index)
+        if code < 48 || code > 57 return .Err("invalid syntax")
+        const digit = code - 48
+        if out > (limit - digit) / 10 return .Err("value out of range")
+        out = out * 10 + digit
+        index += 1
+    }
+    .Ok(out)
+}
+
+// Reads a whole number as Go's strconv.ParseInt does in base 10.
+fn signedOf(value String) Result<i64, String> {
+    var digits = text.Copy(value)
+    var negative = false
+    if text.StartsWith(value, "+") || text.StartsWith(value, "-") {
+        negative = text.StartsWith(value, "-")
+        digits = texts.Slice(value, 1, text.ByteLen(value))
+    }
+    var limit u64 = 9223372036854775807
+    if negative {
+        limit = 9223372036854775808
+    }
+    const magnitude = unsignedOf(digits, limit) else reason {
+        return .Err(reason)
+    }
+    if !negative {
+        const positive = i64.From(magnitude) else {
+            return .Err("value out of range")
+        }
+        return .Ok(positive)
+    }
+    if magnitude == 9223372036854775808 return .Ok(-9223372036854775807 - 1)
+    const small = i64.From(magnitude) else {
+        return .Err("value out of range")
+    }
+    .Ok(-small)
+}
+
+fn signedOr(value String, fallback i64) i64 {
+    const read = signedOf(value) else {
+        return fallback
+    }
+    read
+}
+
+// The lines of a file that are neither empty nor comments, split at
+// colons, with a NUL byte between the fields of a line.
+fn readLines(path String) Result<texts.List, failure> {
+    const read = readFile(path) else why {
+        return .Err(why)
+    }
+    const lines = scannedLines(texts.Lossy(read)) else reason {
+        return .Err(plainFailure(reason))
+    }
+    var out = texts.NewList()
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if line == "" || text.StartsWith(line, "#") continue
+        out.Append(text.Copy(line))
+    }
+    .Ok(out)
+}
+
+// The accounts of a system and the rules that tell the people among them.
+struct Database {
+    // Names the root directory the files are read under.
+    Root String
+    // Lists the administrator groups, in order of preference.
+    AdminGroups texts.List
+    // Holds the lowest id of a person.
+    UIDMin u32
+    // Holds the highest id of a person.
+    UIDMax u32
+
+    fn path(self, name String) String {
+        joined(joined(self.Root, "etc"), name)
+    }
+
+    // Reads UID_MIN and UID_MAX from login.defs, as the reference daemon
+    // does, stopping at a line too long for its scanner.
+    fn readLoginDefs(&self) void {
+        const read = readFile(self.path("login.defs"))
+        const data = match read {
+            Err(why): {
+                return
+            }
+            Ok(found): found
+        }
+        const content = texts.Lossy(data)
+        const size = text.ByteLen(content)
+        var start u64 = 0
+        while start < size {
+            var end = start
+            while end < size && texts.ByteAt(content, end) != 10 {
+                end += 1
+            }
+            if end - start >= 65536 return
+            var cut = end
+            if cut > start && texts.ByteAt(content, cut - 1) == 13 {
+                cut -= 1
+            }
+            self.loginSetting(texts.Slice(content, start, cut))
+            start = end + 1
+        }
+    }
+
+    fn loginSetting(&self, line String) void {
+        const fields = spaceFields(line)
+        if fields.Len() != 2 || text.StartsWith(fields.At(0), "#") return
+        const value = unsignedOf(fields.At(1), 4294967295) else {
+            return
+        }
+        const number = u32.From(value) else {
+            return
+        }
+        if fields.At(0) == "UID_MIN" {
+            self.UIDMin = number
+        }
+        if fields.At(0) == "UID_MAX" {
+            self.UIDMax = number
+        }
+    }
+
+    fn isAdminGroup(self, name String) bool {
+        self.AdminGroups.Contains(name)
+    }
+
+    // Names the administrator group the system has, the first one when it
+    // has none of them.
+    fn AdminGroup(self) String {
+        const read = readLines(self.path("group"))
+        const groups = match read {
+            Err(why): {
+                return text.Copy(self.AdminGroups.At(0))
+            }
+            Ok(found): found
+        }
+        var wanted = 0
+        while wanted < self.AdminGroups.Len() {
+            const name = self.AdminGroups.At(wanted)
+            var index = 0
+            while index < groups.Len() {
+                if texts.Split(groups.At(index), 58).At(0) == name {
+                    return text.Copy(name)
+                }
+                index += 1
+            }
+            wanted += 1
+        }
+        text.Copy(self.AdminGroups.At(0))
+    }
+
+    // Reads every account, sorted by id.
+    fn Load(self) Result<Users, String> {
+        const passwd = readLines(self.path("passwd")) else why {
+            return .Err("read passwd: " + why.reason)
+        }
+        var secrets = shadowTable()
+        const shadow = readLines(self.path("shadow"))
+        match shadow {
+            Ok(lines): {
+                secrets = shadowOf(lines)
+            }
+            Err(why): {
+                if !why.absent && !why.refused {
+                    return .Err("read shadow: " + why.reason)
+                }
+            }
+        }
+        const admins = self.adminMembers()
+        var out = NoUsers()
+        var index = 0
+        while index < passwd.Len() {
+            const fields = texts.Split(passwd.At(index), 58)
+            index += 1
+            if fields.Len() < 7 continue
+            out.insert(userOf(fields, secrets, admins))
+        }
+        .Ok(out)
+    }
+
+    fn adminMembers(self) texts.List {
+        var out = texts.NewList()
+        const read = readLines(self.path("group"))
+        const groups = match read {
+            Err(why): {
+                return out
+            }
+            Ok(found): found
+        }
+        var index = 0
+        while index < groups.Len() {
+            const fields = texts.Split(groups.At(index), 58)
+            index += 1
+            if fields.Len() < 4 || !self.isAdminGroup(fields.At(0)) continue
+            const members = texts.Split(fields.At(3), 44)
+            var member = 0
+            while member < members.Len() {
+                if members.At(member) != "" {
+                    out.Append(text.Copy(members.At(member)))
+                }
+                member += 1
+            }
+        }
+        out
+    }
+
+    // Reads the accounts of people.
+    fn Humans(self) Result<Users, String> {
+        const all = self.Load() else reason {
+            return .Err(reason)
+        }
+        .Ok(all.Humans(self.UIDMin, self.UIDMax))
+    }
+}
+
+// The hashes and aging fields of the shadow file by user name.
+struct shadowTable {
+    names texts.List
+    hashes texts.List
+    hashed texts.List
+    agings texts.List
+
+    // Finds the last line of a user, or the last one with a hash.
+    fn find(self, name String, hashed bool) i32 {
+        var index = self.names.Len() - 1
+        while index >= 0 {
+            const counts = !hashed || self.hashed.Is(index, "1")
+            if counts && self.names.Is(index, name) return index
+            index -= 1
+        }
+        - 1
+    }
+}
+
+fn shadowTable() shadowTable {
+    shadowTable {
+        names = texts.NewList()
+        hashes = texts.NewList()
+        hashed = texts.NewList()
+        agings = texts.NewList()
+    }
+}
+
+fn shadowOf(lines texts.List) shadowTable {
+    var out = shadowTable()
+    var index = 0
+    while index < lines.Len() {
+        const fields = texts.Split(lines.At(index), 58)
+        index += 1
+        out.names.Append(text.Copy(fields.At(0)))
+        if fields.Len() >= 2 {
+            out.hashes.Append(text.Copy(fields.At(1)))
+            out.hashed.Append("1")
+        } else {
+            out.hashes.Append("")
+            out.hashed.Append("")
+        }
+        out.agings.Append(agingOf(fields))
+    }
+    out
+}
+
+// The six aging fields of a shadow line, -1 for each empty or unreadable.
+fn agingOf(fields texts.List) String {
+    var out = ""
+    var index = 0
+    while index < 6 {
+        var value i64 = -1
+        const position = index + 2
+        if fields.Len() > position && fields.At(position) != "" {
+            value = signedOr(fields.At(position), -1)
+        }
+        if index > 0 {
+            out += " "
+        }
+        out += format.I64(value)
+        index += 1
+    }
+    out
+}
+
+fn userOf(
+    fields texts.List,
+    secrets shadowTable,
+    admins texts.List
+) Option<User> {
+    const uid = unsignedOf(fields.At(2), 4294967295) else {
+        return .None
+    }
+    const gid = unsignedOf(fields.At(3), 4294967295) else {
+        return .None
+    }
+    const name = fields.At(0)
+    var hash = text.Copy(fields.At(1))
+    var aging = "0 0 0 0 0 0"
+    const aged = secrets.find(name, false)
+    if aged >= 0 {
+        aging = text.Copy(secrets.agings.At(aged))
+    }
+    const hashed = secrets.find(name, true)
+    if hashed >= 0 {
+        hash = text.Copy(secrets.hashes.At(hashed))
+    }
+    const user = u32.From(uid) else {
+        return .None
+    }
+    const group = u32.From(gid) else {
+        return .None
+    }
+    .Some(User {
+        Name = text.Copy(name)
+        UID = user
+        GID = group
+        RealName = text.Copy(texts.Split(fields.At(4), 44).At(0))
+        Home = text.Copy(fields.At(5))
+        Shell = text.Copy(fields.At(6))
+        Hash = hash
+        Admin = uid == 0 || admins.Contains(name)
+        Aging = texts.Fields(aging)
+    })
+}
+
+// Creates the database of a system under a root directory, reading the
+// id range of people from its login.defs.
+fn NewDatabase(root String) Database {
+    var groups = texts.NewList()
+    groups.Append("wheel")
+    groups.Append("sudo")
+    groups.Append("admin")
+    var database = Database {
+        Root = text.Copy(root)
+        AdminGroups = groups
+        UIDMin = 1000
+        UIDMax = 60000
+    }
+    database.readLoginDefs()
+    database
+}
+
+// Splits a text at runs of white space as Go's strings.Fields does.
+fn spaceFields(value String) texts.List {
+    var out = texts.NewList()
+    const size = text.ByteLen(value)
+    var start u64 = 0
+    var index u64 = 0
+    var inWord = false
+    while index < size {
+        const rune = texts.RuneAt(value, index)
+        const blank = rune.Valid && texts.IsSpace(rune.Code)
+        if blank && inWord {
+            out.Append(texts.Slice(value, start, index))
+        }
+        if !blank && !inWord {
+            start = index
+        }
+        inWord = !blank
+        index += rune.Width
+    }
+    if inWord {
+        out.Append(texts.Slice(value, start, size))
+    }
+    out
+}
+
+// Reports whether a login name is one the tools accept.
+fn ValidName(name String) bool {
+    const size = text.ByteLen(name)
+    if size == 0 || size > 32 || texts.ByteAt(name, 0) == 45 return false
+    var index u64 = 0
+    while index < size {
+        if !nameByteAllowed(texts.ByteAt(name, index), index, size) {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+fn nameByteAllowed(code u64, index u64, size u64) bool {
+    if (code >= 97 && code <= 122) || code == 95 return true
+    const later = (code >= 48 && code <= 57) || code == 45 || code == 46
+    if later return index > 0
+    code == 36 && index == size - 1
+}
+
+// Reports whether a full name fits the comment field of passwd.
+fn ValidRealName(name String) bool {
+    text.ByteLen(name) <= 256 && !anyOf(name, ":,\n=")
+}
+
+// Reports whether a password hash fits the shadow file.
+fn ValidHash(hash String) bool {
+    text.ByteLen(hash) <= 512 && !anyOf(hash, ":\n")
+}
+
+// Reports whether a text holds any of some ASCII characters.
+fn anyOf(value String, set String) bool {
+    var index u64 = 0
+    while index < text.ByteLen(set) {
+        if text.Contains(value, texts.Slice(set, index, index + 1)) return true
+        index += 1
+    }
+    false
+}
+
+// The accounts of a system, sorted by id, accounts with the same id in
+// the order the file lists them.
+struct Users {
+    names texts.List
+    ids texts.List
+    groups texts.List
+    realNames texts.List
+    homes texts.List
+    shells texts.List
+    hashes texts.List
+    admins texts.List
+    agings texts.List
+
+    // Counts the accounts.
+    fn Len(self) i32 {
+        self.names.Len()
+    }
+
+    // Returns the account at a position.
+    fn At(self, index i32) User {
+        User {
+            Name = text.Copy(self.names.At(index))
+            UID = idOf(self.ids.At(index))
+            GID = idOf(self.groups.At(index))
+            RealName = text.Copy(self.realNames.At(index))
+            Home = text.Copy(self.homes.At(index))
+            Shell = text.Copy(self.shells.At(index))
+            Hash = text.Copy(self.hashes.At(index))
+            Admin = self.admins.Is(index, "1")
+            Aging = texts.Fields(self.agings.At(index))
+        }
+    }
+
+    // Returns the id of the account at a position.
+    fn IDAt(self, index i32) u32 {
+        idOf(self.ids.At(index))
+    }
+
+    // Returns the position of the first account with an id, or -1.
+    fn FindID(self, id u32) i32 {
+        const wanted = format.U32(id)
+        var index = 0
+        while index < self.ids.Len() {
+            if self.ids.Is(index, wanted) return index
+            index += 1
+        }
+        - 1
+    }
+
+    // Returns the position of the first account with a name, or -1.
+    fn FindName(self, name String) i32 {
+        self.names.Find(name)
+    }
+
+    fn add(&self, user User) void {
+        self.names.Append(text.Copy(user.Name))
+        self.ids.Append(format.U32(user.UID))
+        self.groups.Append(format.U32(user.GID))
+        self.realNames.Append(text.Copy(user.RealName))
+        self.homes.Append(text.Copy(user.Home))
+        self.shells.Append(text.Copy(user.Shell))
+        self.hashes.Append(text.Copy(user.Hash))
+        if user.Admin {
+            self.admins.Append("1")
+        } else {
+            self.admins.Append("")
+        }
+        self.agings.Append(texts.Join(user.Aging, " "))
+    }
+
+    // Adds an account after the ones with an id up to its own.
+    fn insert(&self, found Option<User>) void {
+        match found {
+            None: {}
+            Some(user): self.insertUser(user)
+        }
+    }
+
+    fn insertUser(&self, user User) void {
+        var after = NoUsers()
+        var index = self.Len() - 1
+        while index >= 0 && self.IDAt(index) > user.UID {
+            index -= 1
+        }
+        var position = 0
+        while position <= index {
+            after.add(self.At(position))
+            position += 1
+        }
+        after.add(user)
+        while position < self.Len() {
+            after.add(self.At(position))
+            position += 1
+        }
+        self = after
+    }
+
+    // Returns the accounts of people.
+    fn Humans(self, low u32, high u32) Users {
+        var out = NoUsers()
+        var index = 0
+        while index < self.Len() {
+            const user = self.At(index)
+            if user.Human(low, high) {
+                out.add(user)
+            }
+            index += 1
+        }
+        out
+    }
+}
+
+fn idOf(value String) u32 {
+    const read = unsignedOf(value, 4294967295) else {
+        return 0
+    }
+    const id = u32.From(read) else {
+        return 0
+    }
+    id
+}
+
+// Creates an empty list of accounts.
+fn NoUsers() Users {
+    Users {
+        names = texts.NewList()
+        ids = texts.NewList()
+        groups = texts.NewList()
+        realNames = texts.NewList()
+        homes = texts.NewList()
+        shells = texts.NewList()
+        hashes = texts.NewList()
+        admins = texts.NewList()
+        agings = texts.NewList()
+    }
+}
