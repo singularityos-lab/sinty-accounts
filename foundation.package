@@ -5,7 +5,7 @@ language 1
 fcs strict
 source src
 dependency sinty.accounts 0.1.0 path core
-dependency busservice ^0.1.14 registry foundation
+dependency busservice ^0.1.15 registry foundation
 dependency dbus ^0.1.4 registry foundation
 dependency flags ^0.1.0 registry foundation
 dependency linux ^0.1.26 registry foundation

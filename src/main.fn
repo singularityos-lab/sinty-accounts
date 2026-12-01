@@ -66,48 +66,6 @@ fn connect(session bool) Result<own busservice.Bus, String> {
     }
 }
 
-// Takes the name of the daemon, waiting in the queue of the bus while
-// another connection owns it, as the reference's busname.Own does.
-fn claim(&bus busservice.Bus) Result<void, String> {
-    const asked = bus.RequestName(accounts.BusName(), 0) else error {
-        return .Err(busservice.Describe(error))
-    }
-    match asked {
-        PrimaryOwner: .Ok
-        AlreadyOwner: .Ok
-        InQueue: acquired(&bus)
-        _: .Err(accounts.BusName() + " is owned by another process")
-    }
-}
-
-fn acquired(&bus busservice.Bus) Result<void, String> {
-    while true {
-        const next = bus.Await()
-        const message = match next {
-            None: {
-                return .Err("the bus connection closed")
-            }
-            Some(found): found
-        }
-        const taken = message.IsSignal() && message.Member == "NameAcquired" &&
-            message.Interface == "org.freedesktop.DBus" &&
-            message.Signature == "s"
-        if taken && nameOf(message) == accounts.BusName() return .Ok
-    }
-    .Ok
-}
-
-fn nameOf(message dbus.Message) String {
-    const arguments = message.Arguments()
-    match arguments {
-        None: ""
-        Some(decoder): {
-            var reader = decoder
-            reader.String()
-        }
-    }
-}
-
 fn main(arguments [String]) i32 {
     var given = texts.NewList()
     for value in arguments {
@@ -135,7 +93,9 @@ fn main(arguments [String]) i32 {
     }
     var daemon = accounts.NewService(set.Text("root"), set.Text("interfaces"))
     daemon.Start(&bus)
-    const owned = claim(&bus)
+    var names = texts.NewList()
+    names.Append(accounts.BusName())
+    const owned = bus.Own(names)
     match owned {
         Ok: {}
         Err(reason): {
