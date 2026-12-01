@@ -1,5 +1,5 @@
 format foundation.lock/v1
-root sinty.accounts 1.0.0
+root sinty.accounts 0.1.0
 target linux
 package busservice 0.1.14 sha256:1d04234223f6858e273715abfeffff991b0fbdad21a5870603aaab25c723438a registry foundation
 package dbus 0.1.4 sha256:c59768dbce11f6f46ffa0274d26b6bbf73e5770f62c09678ac0f9d2e5eebc447 registry foundation
