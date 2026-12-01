@@ -1,0 +1,175 @@
+package sinty.accounts
+
+import busservice
+import dbus
+import std.text
+import texts
+
+// What a call is refused with: the name of a D-Bus error and its text. An
+// empty name means the call waits for polkit and gets no answer yet.
+struct problem {
+    name String
+    reason String
+}
+
+fn errorPrefix() String {
+    "org.freedesktop.Accounts.Error."
+}
+
+fn failure(reason String) problem {
+    problem { name = errorPrefix() + "Failed" reason = text.Copy(reason) }
+}
+
+fn denial() problem {
+    problem {
+        name = errorPrefix() + "PermissionDenied"
+        reason = "Not authorized"
+    }
+}
+
+fn missing(reason String) problem {
+    problem {
+        name = errorPrefix() + "UserDoesNotExist"
+        reason = text.Copy(reason)
+    }
+}
+
+fn busProblem(kind String, reason String) problem {
+    problem {
+        name = "org.freedesktop.DBus.Error." + kind
+        reason = text.Copy(reason)
+    }
+}
+
+fn unknownProperty(interface String, name String) problem {
+    busProblem("UnknownProperty", interface + "." + name)
+}
+
+fn waiting() problem {
+    problem { name = "" reason = "" }
+}
+
+fn errorReply(call dbus.Message, why problem) own dbus.Message {
+    dbus.NewFailure(call, why.name, why.reason)
+}
+
+// What the checks of one run of a call have found. Polkit is asked
+// without waiting, so a call whose check needs it stops there, and runs
+// again from the start once polkit answers, with the verdicts found so
+// far: the n-th check of a run takes the n-th verdict.
+struct gate {
+    sender String
+    known bool
+    caller u32
+    callerError String
+    verdicts String
+    used u64
+    asking String
+}
+
+fn newGate(sender String, verdicts String) gate {
+    gate {
+        sender = text.Copy(sender)
+        known = false
+        caller = 0
+        callerError = ""
+        verdicts = text.Copy(verdicts)
+        used = 0
+        asking = ""
+    }
+}
+
+// Asks the bus which user owns a connection, in the words godbus gives
+// a failure.
+fn connectionUser(&bus busservice.Bus, name String) Result<u32, String> {
+    var call = dbus.NewMethodCall(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "GetConnectionUnixUser"
+    )
+    const created = dbus.NewEncoder()
+    const encoder = match created {
+        None: {
+            return .Err("out of memory")
+        }
+        Some(found): found
+    }
+    var body = encoder
+    body.String(name)
+    if !call.SetArguments("s", $body) return .Err("out of memory")
+    const reply = bus.Call($call) else error {
+        return .Err(busservice.Describe(error))
+    }
+    if !reply.IsReturn() return .Err(busservice.ErrorText(reply))
+    if reply.Signature != "u" {
+        return .Err("dbus.Store: type mismatch: wrong signature")
+    }
+    const arguments = reply.Arguments()
+    match arguments {
+        None: .Err("out of memory")
+        Some(decoder): {
+            var reader = decoder
+            const uid = reader.Uint32()
+            if reader.Failed() return .Err("dbus: wrong signature")
+            .Ok(uid)
+        }
+    }
+}
+
+methods gate {
+    // Returns the user behind the sender of the call, asking the bus once.
+    fn callerOf(&self, &bus busservice.Bus) Result<u32, String> {
+        if !self.known {
+            const found = connectionUser(&bus, self.sender)
+            match found {
+                Err(reason): {
+                    self.callerError = text.Copy(reason)
+                }
+                Ok(uid): {
+                    self.caller = uid
+                }
+            }
+            self.known = true
+        }
+        if self.callerError != "" return .Err(text.Copy(self.callerError))
+        .Ok(self.caller)
+    }
+
+    // Reports whether the run stopped to ask polkit.
+    fn Waits(self) bool {
+        self.asking != ""
+    }
+}
+
+methods Service {
+    // Checks whether the caller may perform an action, as the reference
+    // does: root always may; polkit decides when it runs or can be
+    // started; otherwise a user may change their own data and an
+    // administrator anything. False while polkit is being asked.
+    fn check(&self, &bus busservice.Bus, &run gate, permission String) bool {
+        if run.caller == 0 return true
+        const slot = run.used
+        run.used += 1
+        if slot < text.ByteLen(run.verdicts) {
+            return texts.ByteAt(run.verdicts, slot) == 97
+        }
+        if run.Waits() return false
+        if bus.PolkitKnown() {
+            run.asking = text.Copy(permission)
+            return false
+        }
+        const allowed = self.fallback(run.caller, permission)
+        if allowed {
+            run.verdicts += "a"
+        } else {
+            run.verdicts += "d"
+        }
+        allowed
+    }
+
+    // Decides an action without polkit.
+    fn fallback(self, caller u32, permission String) bool {
+        permission == ownData() || self.isAdmin(caller)
+    }
+}

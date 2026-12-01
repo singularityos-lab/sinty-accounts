@@ -1,0 +1,281 @@
+package sinty.accounts
+
+import busservice
+import dbus
+import linux
+import std.text
+import texts
+
+// A user and what the store holds for them.
+struct account {
+    user User
+    record Record
+
+    // Returns a value of the user group of the record.
+    fn stored(self, key String) String {
+        self.record.Get(UserGroup(), key)
+    }
+
+    // Reports whether a value of the user group of the record is "true".
+    fn storedFlag(self, key String) bool {
+        self.stored(key) == "true"
+    }
+}
+
+fn userProperties() texts.List {
+    texts.Fields(
+        "Uid:t UserName:s RealName:s AccountType:i HomeDirectory:s " +
+        "Shell:s Email:s Language:s FormatsLocale:s Session:s " +
+        "SessionType:s XSession:s Location:s LoginFrequency:t " +
+        "LoginTime:x LoginHistory:a(xxa{sv}) XHasMessages:b " +
+        "XKeyboardLayouts:as BackgroundFile:s IconFile:s Saved:b " +
+        "Locked:b PasswordMode:i PasswordHint:s AutomaticLogin:b " +
+        "SystemAccount:b LocalAccount:b InputSources:aa{ss}"
+    )
+}
+
+// Splits a list the store keeps with semicolons, leaving out empty items.
+fn splitList(value String) texts.List {
+    var out = texts.NewList()
+    const parts = texts.Split(value, 59)
+    var index = 0
+    while index < parts.Len() {
+        if parts.At(index) != "" {
+            out.Append(text.Copy(parts.At(index)))
+        }
+        index += 1
+    }
+    out
+}
+
+fn textsShape(items texts.List) busservice.Shape {
+    var shape = busservice.NewShape("as")
+    shape.Count(items.Len())
+    var index = 0
+    while index < items.Len() {
+        shape.Text(items.At(index))
+        index += 1
+    }
+    shape
+}
+
+// Reads the input sources the store keeps as `kind:id` items.
+fn sourcesShape(value String) busservice.Shape {
+    const items = splitList(value)
+    var kinds = texts.NewList()
+    var ids = texts.NewList()
+    var index = 0
+    while index < items.Len() {
+        const item = items.At(index)
+        index += 1
+        const colon = text.Find(item, ":")
+        match colon {
+            None: {}
+            Some(at): {
+                kinds.Append(texts.Slice(item, 0, at))
+                ids.Append(texts.Slice(item, at + 1, text.ByteLen(item)))
+            }
+        }
+    }
+    var shape = busservice.NewShape("aa{ss}")
+    shape.Count(kinds.Len())
+    index = 0
+    while index < kinds.Len() {
+        shape.Count(1)
+        shape.Text(kinds.At(index))
+        shape.Text(ids.At(index))
+        index += 1
+    }
+    shape
+}
+
+fn longShape(value u64) busservice.Shape {
+    var shape = busservice.NewShape("t")
+    shape.Long(value)
+    shape
+}
+
+fn emptyShape(signature String) busservice.Shape {
+    var shape = busservice.NewShape(signature)
+    shape.Count(0)
+    shape
+}
+
+methods Service {
+    // Finds a user and loads what the store holds for them.
+    fn accountOf(self, uid u32) Result<account, problem> {
+        const index = self.all.FindID(uid)
+        if index < 0 return .Err(missing("the user no longer exists"))
+        const user = self.all.At(index)
+        const loaded = self.store.Load(user.Name) else reason {
+            return .Err(failure(reason))
+        }
+        .Ok(account { user = user record = loaded })
+    }
+
+    fn iconOf(self, found account) String {
+        const icon = found.record.Get(UserGroup(), "Icon")
+        if icon != "" return icon
+        const path = self.store.IconPath(found.user.Name)
+        const status = linux.Status(path)
+        match status {
+            Err(error): ""
+            Ok(facts): path
+        }
+    }
+
+    // Returns the properties of the user interface.
+    fn mainValues(self, found account) propertySet {
+        var kind i64 = 0
+        if found.user.Admin {
+            kind = 1
+        }
+        const xsession = found.stored("XSession")
+        var session = found.stored("Session")
+        if session == "" {
+            session = text.Copy(xsession)
+        }
+        var set = noProperties()
+        set.put("Uid", longShape(u64.From(found.user.UID)))
+        set.put("UserName", textShape(found.user.Name))
+        set.put("RealName", textShape(found.user.RealName))
+        set.put("AccountType", numberShape("i", kind))
+        set.put("HomeDirectory", textShape(found.user.Home))
+        set.put("Shell", textShape(found.user.Shell))
+        set.put("Email", textShape(found.stored("Email")))
+        set.put("Language", textShape(found.stored("Language")))
+        set.put("FormatsLocale", textShape(found.stored("FormatsLocale")))
+        set.put("Session", textShape(session))
+        set.put("SessionType", textShape(found.stored("SessionType")))
+        set.put("XSession", textShape(xsession))
+        set.put("Location", textShape(found.stored("Location")))
+        set.put("LoginFrequency", longShape(0))
+        set.put("LoginTime", numberShape("x", 0))
+        set.put("LoginHistory", emptyShape("a(xxa{sv})"))
+        self.recordValues(&set, found)
+        set
+    }
+
+    fn recordValues(self, &set propertySet, found account) void {
+        set.put("XHasMessages", flagShape(found.storedFlag("XHasMessages")))
+        const layouts = splitList(found.stored("XKeyboardLayouts"))
+        set.put("XKeyboardLayouts", textsShape(layouts))
+        set.put("BackgroundFile", textShape(found.stored("BackgroundFile")))
+        set.put("IconFile", textShape(self.iconOf(found)))
+        set.put("Saved", flagShape(true))
+        set.put("Locked", flagShape(found.user.Locked()))
+        const mode = i64.From(found.user.PasswordMode())
+        set.put("PasswordMode", numberShape("i", mode))
+        set.put("PasswordHint", textShape(found.stored("PasswordHint")))
+        set.put("AutomaticLogin", flagShape(found.storedFlag("AutomaticLogin")))
+        set.put("SystemAccount", flagShape(found.storedFlag("SystemAccount")))
+        set.put("LocalAccount", flagShape(true))
+        set.put("InputSources", sourcesShape(found.stored("InputSources")))
+    }
+
+    // Returns the properties of an extension interface.
+    fn extensionValues(self, interface String, found account) propertySet {
+        var set = noProperties()
+        const positions = self.extensions.Properties(interface)
+        var index = 0
+        while index < positions.Len() {
+            const position = positionOf(positions.At(index))
+            index += 1
+            const name = self.extensions.NameAt(position)
+            const stored = found.record.Get(interface, name)
+            set.put(name, self.extensions.Value(position, stored))
+        }
+        set
+    }
+
+    // Returns the properties of one interface of a user, or nothing for
+    // an interface the user objects lack.
+    fn valuesOf(self, interface String, found account) Option<propertySet> {
+        if interface == UserInterface() return .Some(self.mainValues(found))
+        if !self.extensions.Has(interface) return .None
+        .Some(self.extensionValues(interface, found))
+    }
+
+    // Writes every interface of a user, to tell later what changed.
+    fn snapshot(self, found account) String {
+        var out = sectionOf(UserInterface(), self.mainValues(found))
+        var index = 0
+        while index < self.extensions.Len() {
+            const interface = self.extensions.InterfaceAt(index)
+            index += 1
+            out += sectionOf(interface, self.extensionValues(interface, found))
+        }
+        out
+    }
+
+    // Reads a user again and tells what changed since the last time: the
+    // changed properties of each interface, then `Changed` when the user
+    // interface changed.
+    fn refresh(&self, &bus busservice.Bus, uid u32) void {
+        const position = self.objectIndex(uid)
+        if position < 0 return
+        const found = self.accountOf(uid) else {
+            return
+        }
+        const before = text.Copy(self.lasts.At(position))
+        self.lasts.Set(position, self.snapshot(found))
+        if before == "" return
+        const path = UserPath(uid)
+        const main = self.mainValues(found)
+        const changed = main.differing(sectionBody(before, UserInterface()))
+        if changed != "" {
+            // A signal the bus does not take is lost, as godbus loses it.
+            discard bus.Send(busservice.ChangedSignal(path, UserInterface(),
+                    main.values.Only(changed)))
+        }
+        self.extensionsChanged(&bus, path, before, found)
+        if changed != "" {
+            // A signal the bus does not take is lost, as godbus loses it.
+            discard bus.Send(dbus.NewSignal(path, UserInterface(), "Changed"))
+        }
+    }
+
+    fn extensionsChanged(
+        self,
+        &bus busservice.Bus,
+        path String,
+        before String,
+        found account
+    ) void {
+        var index = 0
+        while index < self.extensions.Len() {
+            const interface = self.extensions.InterfaceAt(index)
+            index += 1
+            const now = self.extensionValues(interface, found)
+            const changed = now.differing(sectionBody(before, interface))
+            if changed != "" {
+                // A signal the bus does not take is lost, as the
+                // reference loses it.
+                discard bus.Send(busservice.ChangedSignal(path, interface,
+                        now.values.Only(changed)))
+            }
+        }
+    }
+}
+
+fn sectionOf(interface String, set propertySet) String {
+    texts.FromCode(28) + interface + texts.FromCode(29) + set.Encoded()
+}
+
+// Returns what a snapshot holds for one interface.
+fn sectionBody(snapshot String, interface String) String {
+    const opening = texts.FromCode(28) + interface + texts.FromCode(29)
+    const found = text.Find(snapshot, opening)
+    match found {
+        None: ""
+        Some(at): {
+            const start = at + text.ByteLen(opening)
+            const rest = texts.Slice(snapshot, start, text.ByteLen(snapshot))
+            const next = text.Find(rest, texts.FromCode(28))
+            match next {
+                None: rest
+                Some(end): texts.Slice(rest, 0, end)
+            }
+        }
+    }
+}

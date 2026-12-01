@@ -1,0 +1,394 @@
+package sinty.accounts
+
+import busservice
+import dbus
+import std.format
+import std.text
+import texts
+
+fn invalidValue(value String) bool {
+    text.ByteLen(value) > 4096 || text.Contains(value, "\n")
+}
+
+// Reads the input sources a call carries as the `kind:id` items the store
+// keeps, or nothing when one holds a character that would break them.
+fn sourcesOf(call dbus.Message) Option<String> {
+    const arguments = call.Arguments()
+    const decoder = match arguments {
+        None: {
+            return .Some("")
+        }
+        Some(found): found
+    }
+    var reader = decoder
+    var parts = texts.NewList()
+    const end = reader.BeginArray(4)
+    while reader.More(end) {
+        const inner = reader.BeginArray(8)
+        while reader.More(inner) {
+            reader.BeginStruct()
+            const kind = reader.String()
+            const id = reader.String()
+            if anyOf(kind + id, ";:\n") return .None
+            parts.Append(kind + ":" + id)
+        }
+    }
+    .Some(texts.Join(parts, ";"))
+}
+
+fn layoutsOf(call dbus.Message) Option<String> {
+    const arguments = call.Arguments()
+    const decoder = match arguments {
+        None: {
+            return .Some("")
+        }
+        Some(found): found
+    }
+    var reader = decoder
+    var parts = texts.NewList()
+    const end = reader.BeginArray(4)
+    while reader.More(end) {
+        const layout = reader.String()
+        if text.Contains(layout, ";") return .None
+        parts.Append(text.Copy(layout))
+    }
+    .Some(texts.Join(parts, ";"))
+}
+
+// Names the record key each method that only stores a text writes.
+fn keyOf(member String) String {
+    const table = texts.Fields(
+        "SetEmail Email SetLanguage Language SetFormatsLocale FormatsLocale " +
+        "SetXSession XSession SetSession Session SetSessionType SessionType " +
+        "SetLocation Location SetBackgroundFile BackgroundFile " +
+        "SetPasswordHint PasswordHint"
+    )
+    var index = 0
+    while index + 1 < table.Len() {
+        if table.At(index) == member return text.Copy(table.At(index + 1))
+        index += 2
+    }
+    ""
+}
+
+// A value a method stores in the record of a user.
+struct change {
+    key String
+    value String
+}
+
+// Reports whether a method of the user interface only stores a value in
+// the record of the user.
+fn storesKey(member String) bool {
+    const lists = texts.Fields(
+        "SetXHasMessages SetInputSources SetXKeyboardLayouts"
+    )
+    keyOf(member) != "" || lists.Contains(member)
+}
+
+// Reads the key and the value a storing method carries.
+fn storedChange(call dbus.Message) Result<change, problem> {
+    const member = text.Copy(call.Member)
+    const key = keyOf(member)
+    if key != "" return .Ok(change { key = key value = textAt(call, 0) })
+    if member == "SetXHasMessages" {
+        const value = format.Bool(flagOf(call))
+        return .Ok(change { key = "XHasMessages" value = value })
+    }
+    if member == "SetInputSources" {
+        const sources = sourcesOf(call)
+        return match sources {
+            None: .Err(failure("invalid input source"))
+            Some(value): .Ok(change { key = "InputSources" value = value })
+        }
+    }
+    const layouts = layoutsOf(call)
+    match layouts {
+        None: .Err(failure("invalid keyboard layout"))
+        Some(value): .Ok(change { key = "XKeyboardLayouts" value = value })
+    }
+}
+
+methods Service {
+    // Answers a method of the user interface.
+    fn userCall(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message,
+        uid u32,
+        &run gate
+    ) Result<own dbus.Message, problem> {
+        const member = text.Copy(call.Member)
+        if storesKey(member) {
+            const change = storedChange(call) else why {
+                return .Err(why)
+            }
+            return self.setKey(&bus, call, uid, &run, change.key, change.value)
+        }
+        if member == "SetIconFile" return self.setIcon(&bus, call, uid, &run)
+        if member == "GetPasswordExpirationPolicy" {
+            return self.expiration(&bus, call, uid, &run)
+        }
+        if member == "SetPassword" {
+            return self.setPassword(&bus, call, uid, &run)
+        }
+        if member == "SetRealName" {
+            const found = self.admitted(
+                &bus, &run, uid, ownData(), false
+            ) else why {
+                return .Err(why)
+            }
+            const name = textAt(call, 0)
+            if found.user.RealName != name {
+                self.tools.SetRealName(found.user.Name, name) else reason {
+                    return .Err(failure(reason))
+                }
+            }
+            return self.saved(&bus, call, found)
+        }
+        self.adminCall(&bus, call, uid, &run)
+    }
+
+    fn setKey(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message,
+        uid u32,
+        &run gate,
+        key String,
+        value String
+    ) Result<own dbus.Message, problem> {
+        if invalidValue(value) return .Err(failure("invalid value for " + key))
+        const admittedFound = self.admitted(
+            &bus, &run, uid, ownData(), false
+        ) else why {
+            return .Err(why)
+        }
+        var found = admittedFound
+        found.record.Set(UserGroup(), key, value)
+        self.saved(&bus, call, found)
+    }
+
+    // Answers the methods only an administrator may call.
+    fn adminCall(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message,
+        uid u32,
+        &run gate
+    ) Result<own dbus.Message, problem> {
+        const member = text.Copy(call.Member)
+        if member == "SetAccountType" {
+            const kind = signedOfCall(call)
+            if kind != 0 && kind != 1 {
+                return .Err(failure("unknown account type"))
+            }
+        }
+        const admittedFound = self.admitted(
+            &bus, &run, uid, administer(), true
+        ) else why {
+            return .Err(why)
+        }
+        var found = admittedFound
+        const changed = self.adminChange(call, &found)
+        match changed {
+            Err(reason): .Err(failure(reason))
+            Ok: self.saved(&bus, call, found)
+        }
+    }
+
+    fn adminChange(
+        self,
+        call dbus.Message,
+        &found account
+    ) Result<void, String> {
+        const member = text.Copy(call.Member)
+        const named = texts.Fields("SetUserName SetHomeDirectory SetShell")
+        if named.Contains(member) return self.textChange(call, &found)
+        if member == "SetLocked" {
+            const locked = flagOf(call)
+            if found.user.Locked() == locked return .Ok
+            return self.tools.SetLocked(found.user.Name, locked)
+        }
+        if member == "SetAutomaticLogin" {
+            return self.automaticLogin(call, &found)
+        }
+        if member == "SetAccountType" return self.accountType(call, &found)
+        self.passwordMode(call, &found)
+    }
+
+    fn accountType(
+        self,
+        call dbus.Message,
+        &found account
+    ) Result<void, String> {
+        const admin = signedOfCall(call) == 1
+        if found.user.Admin == admin return .Ok
+        if found.user.UID == 0 {
+            return .Err("the root account is always an administrator")
+        }
+        self.tools.SetAdmin(found.user.Name, admin)
+    }
+
+    fn passwordMode(
+        self,
+        call dbus.Message,
+        &found account
+    ) Result<void, String> {
+        const mode = signedOfCall(call)
+        if mode == 0 return .Ok
+        if mode == 1 return self.tools.ExpireNow(found.user.Name)
+        if mode == 2 return self.tools.SetHash(found.user.Name, "")
+        .Err("unknown password mode")
+    }
+
+    // Changes the name, the home directory or the shell of an account.
+    fn textChange(
+        self,
+        call dbus.Message,
+        &found account
+    ) Result<void, String> {
+        const value = textAt(call, 0)
+        if call.Member == "SetHomeDirectory" {
+            if found.user.Home == value return .Ok
+            return self.tools.SetHome(found.user.Name, value)
+        }
+        if call.Member == "SetShell" {
+            if found.user.Shell == value return .Ok
+            return self.tools.SetShell(found.user.Name, value)
+        }
+        if found.user.Name == value return .Ok
+        self.tools.Rename(found.user.Name, value) else reason {
+            return .Err(reason)
+        }
+        self.store.Rename(found.user.Name, value)
+    }
+
+    fn automaticLogin(
+        self,
+        call dbus.Message,
+        &found account
+    ) Result<void, String> {
+        if !flagOf(call) {
+            found.record.Delete(UserGroup(), "AutomaticLogin")
+            return .Ok
+        }
+        var index = 0
+        while index < self.entries.Len() {
+            const other = self.entries.At(index)
+            index += 1
+            if other.UID == found.user.UID continue
+            const loaded = self.store.Load(other.Name)
+            match loaded {
+                Err(reason): {}
+                Ok(record): {
+                    if record.Get(UserGroup(), "AutomaticLogin") == "true" {
+                        var cleared = record
+                        cleared.Delete(UserGroup(), "AutomaticLogin")
+                        self.store.Save(other.Name, cleared) else reason {
+                            return .Err(reason)
+                        }
+                    }
+                }
+            }
+        }
+        found.record.Set(UserGroup(), "AutomaticLogin", "true")
+        .Ok
+    }
+
+    fn setPassword(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message,
+        uid u32,
+        &run gate
+    ) Result<own dbus.Message, problem> {
+        const hint = textAt(call, 1)
+        if invalidValue(hint) return .Err(failure("invalid password hint"))
+        const admittedFound = self.admitted(
+            &bus, &run, uid, ownPassword(), false
+        ) else why {
+            return .Err(why)
+        }
+        var found = admittedFound
+        self.tools.SetHash(found.user.Name, textAt(call, 0)) else reason {
+            return .Err(failure(reason))
+        }
+        if hint == "" {
+            found.record.Delete(UserGroup(), "PasswordHint")
+        } else {
+            found.record.Set(UserGroup(), "PasswordHint", hint)
+        }
+        self.saved(&bus, call, found)
+    }
+
+    fn expiration(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message,
+        uid u32,
+        &run gate
+    ) Result<own dbus.Message, problem> {
+        const caller = run.callerOf(&bus) else reason {
+            return .Err(failure(reason))
+        }
+        const index = self.all.FindID(uid)
+        if index < 0 return .Err(missing("the user no longer exists"))
+        const user = self.all.At(index)
+        if caller != user.UID && !self.check(&bus, &run, administer()) {
+            if run.Waits() return .Err(waiting())
+            return .Err(denial())
+        }
+        var shape = busservice.NewShape("xxxxxx")
+        shape.Number(user.AgingAt(5))
+        var field = 0
+        while field < 5 {
+            shape.Number(user.AgingAt(field))
+            field += 1
+        }
+        .Ok(busservice.ShapedReply(call, shape))
+    }
+
+    fn setIcon(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message,
+        uid u32,
+        &run gate
+    ) Result<own dbus.Message, problem> {
+        const caller = run.callerOf(&bus) else reason {
+            return .Err(failure(reason))
+        }
+        const path = textAt(call, 0)
+        if path == "" {
+            const admittedCleared = self.admitted(
+                &bus, &run, uid, ownData(), false
+            ) else why {
+                return .Err(why)
+            }
+            var cleared = admittedCleared
+            cleared.record.Delete(UserGroup(), "Icon")
+            removeQuietly(self.store.IconPath(cleared.user.Name)) else reason {
+                return .Err(failure(reason))
+            }
+            return self.saved(&bus, call, cleared)
+        }
+        const admin = self.check(&bus, &run, administer())
+        if run.Waits() return .Err(waiting())
+        const data = readIcon(path, caller, admin) else reason {
+            return .Err(failure(reason))
+        }
+        const admittedFound = self.admitted(
+            &bus, &run, uid, ownData(), false
+        ) else why {
+            return .Err(why)
+        }
+        var found = admittedFound
+        const name = text.Copy(found.user.Name)
+        const installed = self.store.InstallIcon(name, data) else reason {
+            return .Err(failure(reason))
+        }
+        found.record.Set(UserGroup(), "Icon", installed)
+        self.saved(&bus, call, found)
+    }
+}

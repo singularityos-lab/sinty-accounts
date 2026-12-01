@@ -1,0 +1,1 @@
+<node><interface name="com.example.Second"><property name="Flag" type="b" access="readwrite"/></interface></node>

@@ -1,0 +1,200 @@
+package sinty.accountsd
+
+import busservice
+import dbus
+import flags
+import sinty.accounts
+import std.env
+import std.io
+import std.text
+import sysfiles
+import texts
+
+fn complain(message String) void {
+    // Nothing can be done about a standard error that is closed.
+    discard io.WriteStderrText(message)
+}
+
+// Ends the program the way Go's log.Fatalf does.
+fn fatal(message String) i32 {
+    complain("sinty-accountsd: " + message + "\n")
+    1
+}
+
+fn options() flags.Set {
+    var program = sysfiles.ProgramName()
+    if program == "" {
+        program = "sinty-accountsd"
+    }
+    var set = flags.NewSet(program)
+    set.String("root", "/", "root of the user database")
+    set.String("interfaces", "/usr/share/accountsservice/interfaces",
+        "directory of extension interface descriptions")
+    set.Bool("session-bus", false, "serve on the session bus, for testing")
+    set
+}
+
+// Connects to the session bus, or to the system bus, waiting a minute
+// for the system bus to come up.
+fn connect(session bool) Result<own busservice.Bus, String> {
+    if !session {
+        const opened = busservice.ConnectSystem()
+        match opened {
+            Ok(bus): {
+                return .Ok(bus)
+            }
+            Err(error): {
+                return .Err(busservice.Describe(error))
+            }
+        }
+    }
+    const configured = env.Get("DBUS_SESSION_BUS_ADDRESS") else {
+        return .Err("dbus: couldn't determine address of session bus")
+    }
+    const address = match configured {
+        None: ""
+        Some(found): found
+    }
+    const socket = busservice.SocketPath(address, "")
+    if socket == "" {
+        return .Err("dbus: couldn't determine address of session bus")
+    }
+    const opened = busservice.Connect(socket)
+    match opened {
+        Ok(bus): .Ok(bus)
+        Err(error): .Err(busservice.Describe(error))
+    }
+}
+
+// Takes the name of the daemon, waiting in the queue of the bus while
+// another connection owns it, as the reference's busname.Own does.
+fn claim(&bus busservice.Bus) Result<void, String> {
+    const asked = bus.RequestName(accounts.BusName(), 0) else error {
+        return .Err(busservice.Describe(error))
+    }
+    match asked {
+        PrimaryOwner: .Ok
+        AlreadyOwner: .Ok
+        InQueue: acquired(&bus)
+        _: .Err(accounts.BusName() + " is owned by another process")
+    }
+}
+
+fn acquired(&bus busservice.Bus) Result<void, String> {
+    while true {
+        const next = bus.Await()
+        const message = match next {
+            None: {
+                return .Err("the bus connection closed")
+            }
+            Some(found): found
+        }
+        const taken = message.IsSignal() && message.Member == "NameAcquired" &&
+            message.Interface == "org.freedesktop.DBus" &&
+            message.Signature == "s"
+        if taken && nameOf(message) == accounts.BusName() return .Ok
+    }
+    .Ok
+}
+
+fn nameOf(message dbus.Message) String {
+    const arguments = message.Arguments()
+    match arguments {
+        None: ""
+        Some(decoder): {
+            var reader = decoder
+            reader.String()
+        }
+    }
+}
+
+fn main(arguments [String]) i32 {
+    var given = texts.NewList()
+    for value in arguments {
+        given.Append(text.Copy(value))
+    }
+    var set = options()
+    const outcome = set.Parse(given)
+    if outcome.Help {
+        complain(set.Usage())
+        return 0
+    }
+    if outcome.Failure != "" {
+        complain(outcome.Failure + "\n" + set.Usage())
+        return 2
+    }
+    const opened = connect(set.On("session-bus"))
+    var bus = match opened {
+        Ok(found): found
+        Err(reason): {
+            return fatal("bus: " + reason)
+        }
+    }
+    if !bus.HoldTermination() {
+        return fatal("cannot hold the termination signals")
+    }
+    var daemon = accounts.NewService(set.Text("root"), set.Text("interfaces"))
+    daemon.Start(&bus)
+    const owned = claim(&bus)
+    match owned {
+        Ok: {}
+        Err(reason): {
+            return fatal("request name " + accounts.BusName() + ": " + reason)
+        }
+    }
+    daemon.Follow(&bus)
+    serve(&bus, &daemon)
+    0
+}
+
+fn watchToken() u64 {
+    16
+}
+
+// Answers calls and follows the account files until asked to end.
+fn serve(&bus busservice.Bus, &daemon accounts.Service) void {
+    var watched = -1
+    while true {
+        watched = rewatch(&bus, watched, daemon.Descriptor())
+        const wake = bus.Idle(daemon.Deadline())
+        if wake.Ended return
+        if wake.Arrived {
+            const read = bus.Next()
+            match read {
+                Ok(message): handle(&bus, &daemon, message)
+                Err(error): {
+                    return
+                }
+            }
+        }
+        if wake.Token == watchToken() {
+            daemon.Readable(&bus)
+        }
+        daemon.Due(&bus)
+    }
+}
+
+fn rewatch(&bus busservice.Bus, watched i32, descriptor i32) i32 {
+    if watched == descriptor return watched
+    if watched >= 0 {
+        bus.Forget(watched)
+    }
+    if descriptor < 0 return -1
+    if !bus.Watch(descriptor, watchToken()) return -1
+    descriptor
+}
+
+fn handle(
+    &bus busservice.Bus,
+    &daemon accounts.Service,
+    message dbus.Message
+) void {
+    if message.IsCall() {
+        daemon.Handle(&bus, message)
+        return
+    }
+    if message.IsReturn() || message.IsFailure() {
+        // An answer nobody waits for is dropped, as godbus drops it.
+        discard daemon.Returned(&bus, message)
+    }
+}

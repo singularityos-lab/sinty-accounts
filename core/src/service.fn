@@ -1,0 +1,405 @@
+package sinty.accounts
+
+import busservice
+import dbus
+import dirwatch
+import linux
+import std.collections
+import std.format
+import std.text
+import texts
+
+// Names the bus name of the service.
+fn BusName() String {
+    "org.freedesktop.Accounts"
+}
+
+// Names the path of the manager object.
+fn ManagerPath() String {
+    "/org/freedesktop/Accounts"
+}
+
+fn managerInterface() String {
+    "org.freedesktop.Accounts"
+}
+
+// Names the interface of the user objects.
+fn UserInterface() String {
+    "org.freedesktop.Accounts.User"
+}
+
+fn propertiesInterface() String {
+    "org.freedesktop.DBus.Properties"
+}
+
+fn introspectableInterface() String {
+    "org.freedesktop.DBus.Introspectable"
+}
+
+// Names the version the manager reports.
+fn Version() String {
+    "0.1.0"
+}
+
+fn administer() String {
+    "org.freedesktop.accounts.user-administration"
+}
+
+fn ownData() String {
+    "org.freedesktop.accounts.change-own-user-data"
+}
+
+fn ownPassword() String {
+    "org.freedesktop.accounts.change-own-password"
+}
+
+// Returns the path of the object of a user.
+fn UserPath(uid u32) String {
+    "/org/freedesktop/Accounts/User" + format.U32(uid)
+}
+
+// A call that waits for polkit to answer one of its checks.
+struct parkedCall {
+    serial u32
+    call own dbus.Message
+    verdicts String
+    caller u32
+    asked String
+}
+
+// The accounts service: the manager object and one object for each
+// person, and for each account someone asked for.
+struct Service {
+    database Database
+    tools Tools
+    store Store
+    extensions Extensions
+    all Users
+    entries Users
+    objects texts.List
+    lasts texts.List
+    lastManager String
+    knownManager bool
+    stamp String
+    parked own collections.Queue<own parkedCall>
+    watcher own dirwatch.Watch
+
+    fn lookup(self, uid u32) Option<User> {
+        const index = self.all.FindID(uid)
+        if index < 0 return .None
+        .Some(self.all.At(index))
+    }
+
+    fn lookupName(self, name String) Option<User> {
+        const index = self.all.FindName(name)
+        if index < 0 return .None
+        .Some(self.all.At(index))
+    }
+
+    fn nameOf(self, uid u32) String {
+        const index = self.all.FindID(uid)
+        if index < 0 return ""
+        text.Copy(self.all.At(index).Name)
+    }
+
+    fn isAdmin(self, uid u32) bool {
+        const index = self.all.FindID(uid)
+        index >= 0 && self.all.At(index).Admin
+    }
+
+    fn objectIndex(self, uid u32) i32 {
+        self.objects.Find(format.U32(uid))
+    }
+
+    // Lists the paths of the objects the service exports.
+    fn Paths(self) texts.List {
+        var out = texts.NewList()
+        out.Append(ManagerPath())
+        var index = 0
+        while index < self.objects.Len() {
+            out.Append(UserPath(idOf(self.objects.At(index))))
+            index += 1
+        }
+        out
+    }
+
+    // Reports whether an object of the service lives at a path.
+    fn Exports(self, path String) bool {
+        self.Paths().Contains(path)
+    }
+
+    // Builds the table of the objects and the interfaces they answer on,
+    // in the order the reference exports them.
+    fn table(self) busservice.Exports {
+        var out = busservice.NoExports()
+        out.Add(ManagerPath(), managerInterface(), managerMembers())
+        out.Add(ManagerPath(), propertiesInterface(), propertiesMembers())
+        out.Add(ManagerPath(), introspectableInterface(), "Introspect:")
+        var index = 0
+        while index < self.objects.Len() {
+            const path = UserPath(idOf(self.objects.At(index)))
+            index += 1
+            out.Add(path, UserInterface(), userMembers())
+            out.Add(path, propertiesInterface(), propertiesMembers())
+            out.Add(path, introspectableInterface(), "Introspect:")
+        }
+        out
+    }
+
+    // A text that changes when the account files change.
+    fn fileStamp(self) String {
+        var out = ""
+        const names = texts.Fields("passwd shadow group")
+        var index = 0
+        while index < names.Len() {
+            const name = names.At(index)
+            index += 1
+            out += stampOf(self.database.path(name), name)
+        }
+        out
+    }
+
+    // Reports whether the account files changed since they were last read.
+    fn Stale(self) bool {
+        self.fileStamp() != self.stamp
+    }
+
+    fn managerValues(self) propertySet {
+        var paths = texts.NewList()
+        var index = 0
+        while index < self.entries.Len() {
+            const user = self.entries.At(index)
+            index += 1
+            const loaded = self.store.Load(user.Name)
+            match loaded {
+                Err(reason): {}
+                Ok(record): {
+                    if record.Get(UserGroup(), "AutomaticLogin") == "true" {
+                        paths.Append(UserPath(user.UID))
+                    }
+                }
+            }
+        }
+        var set = noProperties()
+        set.put("DaemonVersion", textShape(Version()))
+        set.put("HasNoUsers", flagShape(self.entries.Len() == 0))
+        set.put("HasMultipleUsers", flagShape(self.entries.Len() > 1))
+        set.put("AutomaticLoginUsers", pathsShape(paths))
+        set
+    }
+
+    // Reads the account files again, drops the objects of accounts that
+    // are no longer people nor asked for, makes the ones of new people,
+    // and tells what changed.
+    fn reload(&self, &bus busservice.Bus) void {
+        self.stamp = self.fileStamp()
+        const loaded = self.database.Load()
+        const all = match loaded {
+            Err(reason): {
+                return
+            }
+            Ok(users): users
+        }
+        const humans = all.Humans(self.database.UIDMin, self.database.UIDMax)
+        self.all = all
+        self.dropStale(&bus, humans)
+        self.entries = humans
+        var index = 0
+        while index < self.entries.Len() {
+            self.ensure(&bus, self.entries.IDAt(index))
+            index += 1
+        }
+        index = 0
+        while index < self.objects.Len() {
+            self.refresh(&bus, idOf(self.objects.At(index)))
+            index += 1
+        }
+        self.announceManager(&bus)
+    }
+
+    fn dropStale(&self, &bus busservice.Bus, humans Users) void {
+        var index = 0
+        while index < self.objects.Len() {
+            const uid = idOf(self.objects.At(index))
+            if self.kept(uid) || humans.FindID(uid) >= 0 {
+                index += 1
+                continue
+            }
+            self.objects = self.objects.WithoutAt(index)
+            self.lasts = self.lasts.WithoutAt(index)
+            announce(&bus, ManagerPath(), managerInterface(), "UserDeleted",
+                UserPath(uid))
+        }
+    }
+
+    // Reports whether someone asked to keep the object of an account.
+    fn kept(self, uid u32) bool {
+        const loaded = self.store.Load(self.nameOf(uid))
+        match loaded {
+            Err(reason): false
+            Ok(record): {
+                record.Get(UserGroup(), "Cached") == "true" &&
+                    self.all.FindID(uid) >= 0
+            }
+        }
+    }
+
+    fn announceManager(&self, &bus busservice.Bus) void {
+        const now = self.managerValues()
+        const changed = now.differing(self.lastManager)
+        if changed != "" && self.knownManager {
+            // A signal the bus does not take is lost, as godbus loses it.
+            discard bus.Send(busservice.ChangedSignal(ManagerPath(),
+                    managerInterface(), now.values.Only(changed)))
+        }
+        self.lastManager = now.Encoded()
+        self.knownManager = true
+    }
+
+    // Makes the object of a user when it is not there yet.
+    fn ensure(&self, &bus busservice.Bus, uid u32) void {
+        if self.objectIndex(uid) >= 0 return
+        self.objects.Append(format.U32(uid))
+        self.lasts.Append("")
+        announce(&bus, ManagerPath(), managerInterface(), "UserAdded",
+            UserPath(uid))
+    }
+}
+
+// Sends a signal that carries one object path.
+fn announce(
+    &bus busservice.Bus,
+    path String,
+    interface String,
+    member String,
+    object String
+) void {
+    var signal = dbus.NewSignal(path, interface, member)
+    const created = dbus.NewEncoder()
+    match created {
+        None: {}
+        Some(encoder): {
+            var body = encoder
+            body.ObjectPath(object)
+            // A signal that cannot carry its value goes out empty.
+            discard signal.SetArguments("o", $body)
+        }
+    }
+    // A signal the bus does not take is lost, as the reference loses it.
+    discard bus.Send($signal)
+}
+
+fn stampOf(path String, name String) String {
+    const status = linux.Status(path) else {
+        return ""
+    }
+    const changed = linux.ModifiedTime(path) else {
+        return ""
+    }
+    name + ":" + format.I64(changed) + ":" + format.U64(status.Size) + ";"
+}
+
+fn managerMembers() String {
+    "ListCachedUsers: FindUserById:x FindUserByName:s CreateUser:ssi " +
+        "CacheUser:s UncacheUser:s DeleteUser:xb GetUsersLanguages:"
+}
+
+fn propertiesMembers() String {
+    "Get:ss GetAll:s Set:ssv"
+}
+
+fn userMembers() String {
+    "SetUserName:s SetRealName:s SetEmail:s SetLanguage:s " +
+        "SetFormatsLocale:s SetInputSources:aa{ss} SetXSession:s " +
+        "SetSession:s SetSessionType:s SetLocation:s SetHomeDirectory:s " +
+        "SetShell:s SetXHasMessages:b SetXKeyboardLayouts:as " +
+        "SetBackgroundFile:s SetIconFile:s SetLocked:b SetAccountType:i " +
+        "SetPasswordMode:i SetPassword:ss SetPasswordHint:s " +
+        "SetAutomaticLogin:b GetPasswordExpirationPolicy:"
+}
+
+fn pathsShape(paths texts.List) busservice.Shape {
+    var shape = busservice.NewShape("ao")
+    shape.Count(paths.Len())
+    var index = 0
+    while index < paths.Len() {
+        shape.Text(paths.At(index))
+        index += 1
+    }
+    shape
+}
+
+// Properties with their values and the way godbus prints each, which
+// tells whether a property changed.
+struct propertySet {
+    values busservice.Values
+    names texts.List
+    printed texts.List
+
+    fn put(&self, name String, shape busservice.Shape) void {
+        self.values.Shaped(name, shape)
+        self.names.Append(text.Copy(name))
+        self.printed.Append(shape.Printed())
+    }
+
+    // Writes the names and printed values, to compare with later.
+    fn Encoded(self) String {
+        var out = ""
+        var index = 0
+        while index < self.names.Len() {
+            out += self.names.At(index) + texts.FromCode(31) +
+                self.printed.At(index) + texts.FromCode(30)
+            index += 1
+        }
+        out
+    }
+
+    // Returns the names, with a space between them, of the properties
+    // that an earlier encoding lacks or printed differently.
+    fn differing(self, before String) String {
+        var out = ""
+        var index = 0
+        while index < self.names.Len() {
+            const entry = self.names.At(index) + texts.FromCode(31) +
+                self.printed.At(index) + texts.FromCode(30)
+            const same = text.StartsWith(before, entry) ||
+                text.Contains(before, texts.FromCode(30) + entry)
+            if !same {
+                if out != "" {
+                    out += " "
+                }
+                out += self.names.At(index)
+            }
+            index += 1
+        }
+        out
+    }
+}
+
+fn noProperties() propertySet {
+    propertySet {
+        values = busservice.NoValues()
+        names = texts.NewList()
+        printed = texts.NewList()
+    }
+}
+
+// Creates the service of a system under a root directory, with the
+// extension interfaces of a directory. Nothing is read until `Start`.
+fn NewService(root String, interfaces String) own Service {
+    own Service {
+        database = NewDatabase(root)
+        tools = Tools { DB = NewDatabase(root) }
+        store = NewStore(root)
+        extensions = LoadExtensions(interfaces)
+        all = NoUsers()
+        entries = NoUsers()
+        objects = texts.NewList()
+        lasts = texts.NewList()
+        lastManager = ""
+        knownManager = false
+        stamp = ""
+        parked = collections.NewQueue<own parkedCall>()
+        watcher = dirwatch.Files(joined(root, "etc"), "passwd shadow group")
+    }
+}

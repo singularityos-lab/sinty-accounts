@@ -1,0 +1,1 @@
+<node><interface name="com.example.Extra"><property name="Color" type="a{ss}" access="readwrite"/><property name="Level" type="u" access="readwrite"/><property name="Name" type="s" access="read"/></interface><interface name="nodot"><property name="X" type="s" access="read"/></interface></node>

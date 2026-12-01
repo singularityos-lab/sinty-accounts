@@ -1,0 +1,418 @@
+package sinty.accounts
+
+import busservice
+import dbus
+import std.format
+import std.text
+import texts
+
+fn textAt(call dbus.Message, index i32) String {
+    const arguments = call.Arguments()
+    match arguments {
+        None: ""
+        Some(decoder): {
+            var reader = decoder
+            var skipped = 0
+            while skipped < index {
+                discard reader.String()
+                skipped += 1
+            }
+            reader.String()
+        }
+    }
+}
+
+fn flagOf(call dbus.Message) bool {
+    const arguments = call.Arguments()
+    match arguments {
+        None: false
+        Some(decoder): {
+            var reader = decoder
+            reader.Bool()
+        }
+    }
+}
+
+fn signedOfCall(call dbus.Message) i32 {
+    const arguments = call.Arguments()
+    match arguments {
+        None: 0
+        Some(decoder): {
+            var reader = decoder
+            reader.Int32()
+        }
+    }
+}
+
+// Reads a call whose first argument is a number of 64 bits and whose
+// second, when there is one, is a flag.
+struct numbered {
+    number i64
+    flag bool
+}
+
+fn numberedOf(call dbus.Message) numbered {
+    var out = numbered { number = 0 flag = false }
+    const arguments = call.Arguments()
+    match arguments {
+        None: {}
+        Some(decoder): {
+            var reader = decoder
+            out.number = reader.Int64()
+            if call.Signature == "xb" {
+                out.flag = reader.Bool()
+            }
+        }
+    }
+    out
+}
+
+fn pathReply(call dbus.Message, path String) own dbus.Message {
+    var shape = busservice.NewShape("o")
+    shape.Text(path)
+    busservice.ShapedReply(call, shape)
+}
+
+fn nothing(call dbus.Message) Result<own dbus.Message, problem> {
+    .Ok(dbus.NewReturn(call))
+}
+
+fn largestID() i64 {
+    4294967295
+}
+
+methods Service {
+    // Lets a call go on when the caller may perform an action.
+    fn require(
+        &self,
+        &bus busservice.Bus,
+        &run gate,
+        permission String
+    ) Result<void, problem> {
+        const known = run.callerOf(&bus)
+        match known {
+            Err(reason): {
+                return .Err(failure(reason))
+            }
+            Ok(uid): {}
+        }
+        if self.check(&bus, &run, permission) return .Ok
+        if run.Waits() return .Err(waiting())
+        .Err(denial())
+    }
+
+    // Lets a change to a user go on, as the reference's mutate does: the
+    // caller may change their own data, and anything with
+    // `user-administration`. Returns the user read again after the check.
+    fn admitted(
+        &self,
+        &bus busservice.Bus,
+        &run gate,
+        uid u32,
+        permission String,
+        adminOnly bool
+    ) Result<account, problem> {
+        const caller = run.callerOf(&bus) else reason {
+            return .Err(failure(reason))
+        }
+        const first = self.accountOf(uid) else why {
+            return .Err(why)
+        }
+        var wanted = text.Copy(permission)
+        if adminOnly || caller != first.user.UID {
+            wanted = administer()
+        }
+        if !self.check(&bus, &run, wanted) {
+            if run.Waits() return .Err(waiting())
+            return .Err(denial())
+        }
+        self.accountOf(uid)
+    }
+
+    // Saves what changed for a user and reads every account again.
+    fn saved(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message,
+        found account
+    ) Result<own dbus.Message, problem> {
+        self.store.Save(found.user.Name, found.record) else reason {
+            return .Err(failure(reason))
+        }
+        self.reload(&bus)
+        nothing(call)
+    }
+
+    // Answers a call to the manager object.
+    fn managerCall(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message,
+        &run gate
+    ) Result<own dbus.Message, problem> {
+        const lookups = texts.Fields(
+            "ListCachedUsers GetUsersLanguages FindUserById FindUserByName"
+        )
+        if lookups.Contains(call.Member) return self.lookupCall(&bus, call)
+        self.require(&bus, &run, administer()) else why {
+            return .Err(why)
+        }
+        self.administeredCall(&bus, call)
+    }
+
+    // Answers the manager methods anybody may call.
+    fn lookupCall(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message
+    ) Result<own dbus.Message, problem> {
+        const member = text.Copy(call.Member)
+        if member == "ListCachedUsers" return .Ok(self.cachedReply(call))
+        if member == "GetUsersLanguages" return .Ok(self.languagesReply(call))
+        if member == "FindUserById" return self.findByID(&bus, call)
+        self.findByName(&bus, call)
+    }
+
+    // Answers the manager methods only an administrator may call.
+    fn administeredCall(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message
+    ) Result<own dbus.Message, problem> {
+        const member = text.Copy(call.Member)
+        if member == "CreateUser" return self.createUser(&bus, call)
+        if member == "DeleteUser" return self.deleteUser(&bus, call)
+        if member == "CacheUser" return self.cacheUser(&bus, call)
+        self.uncacheUser(&bus, call)
+    }
+
+    fn cachedReply(self, call dbus.Message) own dbus.Message {
+        var ids = texts.NewList()
+        var index = 0
+        while index < self.objects.Len() {
+            ids.Append(text.Copy(self.objects.At(index)))
+            index += 1
+        }
+        var paths = texts.NewList()
+        const sorted = sortedIDs(ids)
+        index = 0
+        while index < sorted.Len() {
+            paths.Append(UserPath(idOf(sorted.At(index))))
+            index += 1
+        }
+        busservice.ShapedReply(call, pathsShape(paths))
+    }
+
+    fn languagesReply(self, call dbus.Message) own dbus.Message {
+        var languages = texts.NewList()
+        var index = 0
+        while index < self.entries.Len() {
+            const name = text.Copy(self.entries.At(index).Name)
+            index += 1
+            const loaded = self.store.Load(name)
+            match loaded {
+                Err(reason): {}
+                Ok(record): {
+                    const language = record.Get(UserGroup(), "Language")
+                    if language != "" && !languages.Contains(language) {
+                        languages.Append(text.Copy(language))
+                    }
+                }
+            }
+        }
+        busservice.ShapedReply(call, textsShape(languages.Sorted()))
+    }
+
+    fn findByID(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message
+    ) Result<own dbus.Message, problem> {
+        const id = numberedOf(call).number
+        const reason = "Failed to look up user with uid " + format.I64(id) + "."
+        if id < 0 || id > largestID() return .Err(missing(reason))
+        const uid = u32.From(id) else {
+            return .Err(missing(reason))
+        }
+        if self.all.FindID(uid) < 0 return .Err(missing(reason))
+        self.ensure(&bus, uid)
+        .Ok(pathReply(call, UserPath(uid)))
+    }
+
+    fn findByName(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message
+    ) Result<own dbus.Message, problem> {
+        const name = textAt(call, 0)
+        const index = self.all.FindName(name)
+        if index < 0 {
+            return .Err(unknownName(name))
+        }
+        const uid = self.all.IDAt(index)
+        self.ensure(&bus, uid)
+        self.refresh(&bus, uid)
+        .Ok(pathReply(call, UserPath(uid)))
+    }
+
+    fn createUser(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message
+    ) Result<own dbus.Message, problem> {
+        const name = textAt(call, 0)
+        const fullName = textAt(call, 1)
+        var kind i32 = 0
+        const arguments = call.Arguments()
+        match arguments {
+            None: {}
+            Some(decoder): {
+                var reader = decoder
+                discard reader.String()
+                discard reader.String()
+                kind = reader.Int32()
+            }
+        }
+        if kind != 0 && kind != 1 return .Err(failure("unknown account type"))
+        if self.all.FindName(name) >= 0 {
+            return .Err(problem {
+                name = errorPrefix() + "UserExists"
+                reason = "A user with name '" + name + "' already exists"
+            })
+        }
+        self.tools.Create(name, fullName, kind == 1) else reason {
+            return .Err(failure(reason))
+        }
+        self.reload(&bus)
+        const index = self.all.FindName(name)
+        if index < 0 {
+            return .Err(failure(
+                    "the new user did not appear in the user database"
+                ))
+        }
+        const uid = self.all.IDAt(index)
+        self.ensure(&bus, uid)
+        .Ok(pathReply(call, UserPath(uid)))
+    }
+
+    fn deleteUser(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message
+    ) Result<own dbus.Message, problem> {
+        const asked = numberedOf(call)
+        if asked.number <= 0 || asked.number > largestID() {
+            return .Err(failure("refusing to delete this account"))
+        }
+        const wanted = u32.From(asked.number) else {
+            return .Err(failure("refusing to delete this account"))
+        }
+        const index = self.all.FindID(wanted)
+        if index < 0 {
+            return .Err(missing("Failed to look up user with uid " +
+                    format.I64(asked.number) + "."))
+        }
+        const name = text.Copy(self.all.At(index).Name)
+        self.tools.Delete(name, asked.flag) else reason {
+            return .Err(failure(reason))
+        }
+        self.store.Remove(name) else reason {
+            return .Err(failure(reason))
+        }
+        self.reload(&bus)
+        nothing(call)
+    }
+
+    // Finds a user by the name a call gives and loads their record.
+    fn namedAccount(self, call dbus.Message) Result<account, problem> {
+        const name = textAt(call, 0)
+        const index = self.all.FindName(name)
+        if index < 0 {
+            return .Err(unknownName(name))
+        }
+        const user = self.all.At(index)
+        const loaded = self.store.Load(user.Name) else reason {
+            return .Err(failure(reason))
+        }
+        .Ok(account { user = user record = loaded })
+    }
+
+    fn cacheUser(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message
+    ) Result<own dbus.Message, problem> {
+        const named = self.namedAccount(call) else why {
+            return .Err(why)
+        }
+        var found = named
+        found.record.Set(UserGroup(), "Cached", "true")
+        self.store.Save(found.user.Name, found.record) else reason {
+            return .Err(failure(reason))
+        }
+        self.ensure(&bus, found.user.UID)
+        self.refresh(&bus, found.user.UID)
+        .Ok(pathReply(call, UserPath(found.user.UID)))
+    }
+
+    fn uncacheUser(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message
+    ) Result<own dbus.Message, problem> {
+        const named = self.namedAccount(call) else why {
+            return .Err(why)
+        }
+        var found = named
+        found.record.Delete(UserGroup(), "Cached")
+        self.saved(&bus, call, found)
+    }
+
+    // Answers a call to the properties of the manager.
+    fn managerProperties(self, call dbus.Message) own dbus.Message {
+        const request = busservice.ReadPropertyRequest(call)
+        if call.Member == "Set" {
+            const readOnly = busProblem("PropertyReadOnly", request.Name)
+            return errorReply(call, readOnly)
+        }
+        if request.Interface != managerInterface() {
+            const unknown = busProblem("UnknownInterface", request.Interface)
+            return errorReply(call, unknown)
+        }
+        const set = self.managerValues()
+        if call.Member == "GetAll" {
+            return busservice.ValuesReply(call, set.values)
+        }
+        const reply = busservice.ValueReply(call, set.values, request.Name)
+        match reply {
+            None: errorReply(
+                call,
+                unknownProperty(request.Interface, request.Name)
+            )
+            Some(found): found
+        }
+    }
+}
+
+// Orders user ids from the smallest.
+// The error of a lookup by a name nobody has.
+fn unknownName(name String) problem {
+    missing("Failed to look up user with name " + name + ".")
+}
+
+fn sortedIDs(ids texts.List) texts.List {
+    var padded = texts.NewList()
+    var index = 0
+    while index < ids.Len() {
+        padded.Append(texts.PadLeft(ids.At(index), 10))
+        index += 1
+    }
+    const sorted = padded.Sorted()
+    var out = texts.NewList()
+    index = 0
+    while index < sorted.Len() {
+        out.Append(texts.TrimSpace(sorted.At(index)))
+        index += 1
+    }
+    out
+}

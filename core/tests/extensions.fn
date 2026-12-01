@@ -1,0 +1,75 @@
+package sinty.accounts
+
+import busservice
+
+fn dictionary() busservice.Shape {
+    var shape = busservice.NewShape("a{ss}")
+    shape.Count(2)
+    shape.Text("a")
+    shape.Text("b")
+    shape.Text("c")
+    shape.Text("d")
+    shape
+}
+
+fn decodedAs(stored String, wanted busservice.Shape) bool {
+    const read = decodedValue(stored, wanted.Signature)
+    match read {
+        None: false
+        Some(shape): shape.Equivalent(wanted)
+    }
+}
+
+fn undecoded(stored String) bool {
+    const read = decodedValue(stored, "s")
+    match read {
+        None: true
+        Some(shape): false
+    }
+}
+
+test "values the reference stored read back" {
+    const little = "dbus:bAQAAS4AAAAAAAAANwAAAAEBbwACAAAAL3YAAAAAAAACAXMAAwA" +
+        "AAHYudgAAAAAAAwFzAAEAAAB2AAAAAAAAAAgBZwABdgAABWF7c3N9AAA" +
+        "eAAAAAAAAAAEAAABjAAAAAQAAAGQAAAABAAAAYQAAAAEAAABiAA=="
+    expect(decodedAs(little, dictionary()))
+    const big = "dbus:QgQAAQAAAAgAAAAAAAAANwEBbwAAAAACL3YAAAAAAAACAXMAAAA" +
+        "AA3YudgAAAAAAAwFzAAAAAAF2AAAAAAAAAAgBZwABdgAAAXUAAAAAAAc" +
+        "="
+    expect(decodedAs(big, numberShape("u", 7)))
+    const other = "dbus:bAQAARMAAAAAAAAANwAAAAEBbwACAAAAL3YAAAAAAAACAXMAAwA" +
+        "AAHYudgAAAAAAAwFzAAEAAAB2AAAAAAAAAAgBZwABdgAAAXMAAAoAAAB" +
+        "3cm9uZyBraW5kAA=="
+    expect(decodedAs(other, textShape("wrong kind")))
+}
+
+test "a value written is read back the same" {
+    const written = Encoded(dictionary())
+    match written {
+        None: fail("no encoding")
+        Some(stored): expect(decodedAs(stored, dictionary()))
+    }
+}
+
+test "text that is no stored value is not read" {
+    expect(undecoded("plain text"))
+    expect(undecoded("dbus:!!!!"))
+    expect(undecoded("dbus:"))
+    expect(undecoded("dbus:bAQAAQ=="))
+}
+
+test "interfaces are loaded from the descriptions of a directory" {
+    const loaded = LoadExtensions(testdata() + "/interfaces")
+    expect(loaded.Has("com.example.Extra"))
+    expect(loaded.Has("com.example.Second"))
+    expect(!loaded.Has("nodot"))
+    expect(loaded.Has("com.endlessm.ParentalControls.AppFilter"))
+    expect(loaded.Properties("com.example.Extra").Len() == 3)
+    const level = loaded.Find("com.example.Extra", "Level")
+    expect(level >= 0)
+    expect(loaded.KindAt(level) == "u")
+    expect(loaded.WritableAt(level))
+    const name = loaded.Find("com.example.Extra", "Name")
+    expect(!loaded.WritableAt(name))
+    expect(loaded.Find("com.example.Extra", "Nope") < 0)
+}

@@ -1,0 +1,51 @@
+package sinty.accounts
+
+import busservice
+
+methods Service {
+    // Reads the accounts for the first time and makes the objects of the
+    // people among them.
+    fn Start(&self, &bus busservice.Bus) void {
+        self.reload(&bus)
+    }
+
+    // Starts following the account files, reading them again when one of
+    // them changed.
+    fn Follow(&self, &bus busservice.Bus) void {
+        if self.watcher.Start() {
+            self.filesChanged(&bus)
+        }
+    }
+
+    // Returns the descriptor to wait on for changes to the account files,
+    // or -1 while there is none. It changes after `Readable` and `Due`.
+    fn Descriptor(self) i32 {
+        self.watcher.Descriptor()
+    }
+
+    // Returns how many milliseconds the loop may wait before calling
+    // `Due`, or -1 when it may wait without limit.
+    fn Deadline(self) i64 {
+        self.watcher.Deadline()
+    }
+
+    // Takes what the descriptor of `Descriptor` holds.
+    fn Readable(&self, &bus busservice.Bus) void {
+        if self.watcher.Readable() {
+            self.filesChanged(&bus)
+        }
+    }
+
+    // Tries again what waited for the time `Deadline` gave.
+    fn Due(&self, &bus busservice.Bus) void {
+        if self.watcher.Due() {
+            self.filesChanged(&bus)
+        }
+    }
+
+    fn filesChanged(&self, &bus busservice.Bus) void {
+        if self.Stale() {
+            self.reload(&bus)
+        }
+    }
+}

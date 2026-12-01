@@ -1,0 +1,35 @@
+format foundation.lock/v1
+root sinty.accountsd 1.0.0
+target linux
+package busservice 0.1.14 sha256:1d04234223f6858e273715abfeffff991b0fbdad21a5870603aaab25c723438a registry foundation
+package dbus 0.1.4 sha256:c59768dbce11f6f46ffa0274d26b6bbf73e5770f62c09678ac0f9d2e5eebc447 registry foundation
+package dirwatch 0.1.0 sha256:ebc098460a000a56d9b0a41166c135a0b7cdf6bf5ffb95af4335f751ad8f08ce registry foundation
+package flags 0.1.0 sha256:dc5caa461a424752301eba68285ed3f178807d76bd03533aaef511b236ee6c75 registry foundation
+package linux 0.1.26 sha256:59cd8b020476dec01dd14f578c31f1d322ef7c8beed44c00c4396bd927efe855 registry foundation
+package sinty.accounts 1.0.0 sha256:501a34a503fb8f04c0efd4df58c0d5ee41ced97830c0217f3700c694040f2e28 path core
+package sysfiles 0.1.4 sha256:42a8ae093b0347f722a16675e0971a493ee6a2648b5ace4b9e16516883fa171a registry foundation
+package texts 0.1.7 sha256:15c031f02a612b619067f5eaa1895027a317a507a2b3116d464bacf05b9b6c49 registry foundation
+package xml 0.1.0 sha256:1422e0ddb2ab93cb6401043f2721a8b469820cde75a13f132e8fefa0cfa1e640 registry foundation
+edge busservice dbus
+edge busservice linux
+edge busservice texts
+edge dirwatch linux
+edge dirwatch texts
+edge flags texts
+edge sinty.accounts busservice
+edge sinty.accounts dbus
+edge sinty.accounts dirwatch
+edge sinty.accounts linux
+edge sinty.accounts sysfiles
+edge sinty.accounts texts
+edge sinty.accounts xml
+edge sinty.accountsd busservice
+edge sinty.accountsd dbus
+edge sinty.accountsd flags
+edge sinty.accountsd linux
+edge sinty.accountsd sinty.accounts
+edge sinty.accountsd sysfiles
+edge sinty.accountsd texts
+edge sysfiles linux
+edge sysfiles texts
+edge xml texts

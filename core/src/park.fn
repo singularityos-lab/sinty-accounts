@@ -1,0 +1,124 @@
+package sinty.accounts
+
+import busservice
+import dbus
+import std.text
+
+methods Service {
+    // Answers a call to an object of the service. A call whose check needs
+    // polkit waits for its answer, which `Returned` takes.
+    fn Handle(&self, &bus busservice.Bus, call dbus.Message) void {
+        var run = newGate(call.Sender, "")
+        self.serve(&bus, call, &run)
+    }
+
+    fn serve(&self, &bus busservice.Bus, call dbus.Message, &run gate) void {
+        while true {
+            run.used = 0
+            run.asking = ""
+            const outcome = self.answer(&bus, call, &run)
+            match outcome {
+                Ok(reply): {
+                    bus.Answer(call, $reply)
+                    return
+                }
+                Err(why): {
+                    if why.name != "" {
+                        bus.Answer(call, errorReply(call, why))
+                        return
+                    }
+                }
+            }
+            if self.park(&bus, call, run) return
+            // Polkit cannot be asked: the reference decides without it.
+            if self.fallback(run.caller, run.asking) {
+                run.verdicts += "a"
+            } else {
+                run.verdicts += "d"
+            }
+        }
+    }
+
+    // Asks polkit about the check a call stopped at and keeps the call
+    // until the answer comes. Reports whether polkit was asked.
+    fn park(&self, &bus busservice.Bus, call dbus.Message, run gate) bool {
+        const question = busservice.PolkitQuestion(run.sender, run.asking, true)
+        const message = match question {
+            None: {
+                return false
+            }
+            Some(found): found
+        }
+        const copied = call.Copy()
+        const kept = match copied {
+            None: {
+                return false
+            }
+            Some(found): found
+        }
+        const sent = bus.Send($message) else {
+            return false
+        }
+        self.parked.Enqueue(own parkedCall {
+            serial = sent
+            call = kept
+            verdicts = text.Copy(run.verdicts)
+            caller = run.caller
+            asked = text.Copy(run.asking)
+        })
+        true
+    }
+
+    // Takes the answer to a question asked of polkit and goes on with the
+    // call that waited for it. Reports whether the answer was for one.
+    fn Returned(&self, &bus busservice.Bus, reply dbus.Message) bool {
+        var count = self.parked.Len()
+        while count > 0 {
+            count -= 1
+            const next = self.parked.Dequeue()
+            const waiting = match next {
+                None: {
+                    return false
+                }
+                Some(found): found
+            }
+            if waiting.serial != reply.ReplySerial {
+                self.parked.Enqueue($waiting)
+                continue
+            }
+            self.resume(&bus, reply, $waiting)
+            return true
+        }
+        false
+    }
+
+    fn resume(
+        &self,
+        &bus busservice.Bus,
+        reply dbus.Message,
+        $waiting own parkedCall
+    ) void {
+        var verdict = self.fallback(waiting.caller, waiting.asked)
+        const answer = busservice.PolkitAnswer(reply)
+        match answer {
+            None: {}
+            Some(authorized): {
+                verdict = authorized
+            }
+        }
+        var run = newGate(waiting.call.Sender, waiting.verdicts)
+        run.known = true
+        run.caller = waiting.caller
+        if verdict {
+            run.verdicts += "a"
+        } else {
+            run.verdicts += "d"
+        }
+        self.serve(&bus, waiting.call, &run)
+    }
+
+    // Reports whether calls wait for polkit.
+    fn Waiting(self) bool {
+        self.parked.Len() > 0
+    }
+}

@@ -1,0 +1,135 @@
+package sinty.accounts
+
+import linux
+import std.bytes
+import std.format
+import std.text
+import texts
+
+fn largestIcon() u64 {
+    1048576
+}
+
+fn startsWith(data bytes.Bytes, prefix String) bool {
+    const size = text.ByteLen(prefix)
+    const length = data.Len() else {
+        return false
+    }
+    if length < size return false
+    const head = data.Slice(0, size) else {
+        return false
+    }
+    const written = head.Text() else {
+        return false
+    }
+    written == prefix
+}
+
+fn startsWithBytes(data bytes.Bytes, codes String) bool {
+    const wanted = texts.Fields(codes)
+    var index = 0
+    var offset u64 = 0
+    while index < wanted.Len() {
+        const found = data.At(offset) else {
+            return false
+        }
+        if u64.From(found) != unsignedOr(wanted.At(index)) return false
+        index += 1
+        offset += 1
+    }
+    true
+}
+
+fn unsignedOr(value String) u64 {
+    const read = unsignedOf(value, 255) else {
+        return 256
+    }
+    read
+}
+
+// Reports whether bytes start the way a PNG, JPEG, GIF, BMP or WebP image
+// does.
+fn looksLikeImage(data bytes.Bytes) bool {
+    if startsWithBytes(data, "137 80 78 71 13 10 26 10") return true
+    if startsWithBytes(data, "255 216 255") return true
+    if startsWith(data, "GIF87a") || startsWith(data, "GIF89a") return true
+    if startsWith(data, "BM") return true
+    const size = data.Len() else {
+        return false
+    }
+    if size < 12 || !startsWith(data, "RIFF") return false
+    const tag = data.Slice(8, 12) else {
+        return false
+    }
+    startsWith(tag, "WEBP")
+}
+
+// Reads an icon a user picked, with the reference's rules: an absolute
+// path to a regular file of at most a megabyte that is an image, owned by
+// the user unless an administrator asks or it is a file anyone may read
+// under /usr/share.
+fn readIcon(path String, uid u32, admin bool) Result<own bytes.Bytes, String> {
+    if !text.StartsWith(path, "/") return .Err("the icon path must be absolute")
+    const descriptor = linux.OpenToInspect(path) else {
+        return .Err("cannot open the icon")
+    }
+    const read = readOpenIcon(descriptor, uid, admin)
+    linux.CloseDescriptor(descriptor)
+    read
+}
+
+fn readOpenIcon(
+    descriptor i32,
+    uid u32,
+    admin bool
+) Result<own bytes.Bytes, String> {
+    const facts = linux.DescriptorStatus(descriptor) else {
+        return .Err("the icon is not a regular file")
+    }
+    if !facts.IsRegular() return .Err("the icon is not a regular file")
+    if facts.Size > largestIcon() return .Err("the icon is larger than 1 MB")
+    if !admin && facts.User != uid {
+        const link = "/proc/self/fd/" + format.I32(descriptor)
+        const real = linux.ReadLink(link) else {
+            return .Err("the icon must belong to the user")
+        }
+        const shared = text.StartsWith(real, "/usr/share/") &&
+            (facts.Mode & 4) != 0
+        if !shared return .Err("the icon must belong to the user")
+    }
+    const data = readLimited(descriptor, largestIcon() + 1) else {
+        return .Err("cannot read the icon")
+    }
+    const size = data.Len() else {
+        return .Err("cannot read the icon")
+    }
+    if size > largestIcon() return .Err("cannot read the icon")
+    if !looksLikeImage(data) return .Err("the icon is not an image")
+    .Ok(data)
+}
+
+// Reads a descriptor to its end or to a limit, whichever comes first.
+fn readLimited(descriptor i32, limit u64) Result<own bytes.Bytes, String> {
+    const started = bytes.NewBuilder(limit) else {
+        return .Err("out of memory")
+    }
+    var builder = started
+    var total u64 = 0
+    while total < limit {
+        const chunk = linux.ReadSome(descriptor, limit - total) else {
+            return .Err("read failed")
+        }
+        const size = chunk.Len() else {
+            return .Err("out of memory")
+        }
+        if size == 0 break
+        builder.Write(chunk) else {
+            return .Err("out of memory")
+        }
+        total += size
+    }
+    const done = builder.Finish() else {
+        return .Err("out of memory")
+    }
+    .Ok(done)
+}

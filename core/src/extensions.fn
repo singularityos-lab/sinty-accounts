@@ -1,0 +1,642 @@
+package sinty.accounts
+
+import busservice
+import dbus
+import std.bytes
+import std.format
+import std.text
+import sysfiles
+import texts
+import xml
+
+// The interfaces whose properties the user objects carry beside their
+// own: the parental controls ones, then those the description files of a
+// directory add.
+struct Extensions {
+    interfaces texts.List
+    owners texts.List
+    names texts.List
+    kinds texts.List
+    writable texts.List
+
+    // Counts the interfaces.
+    fn Len(self) i32 {
+        self.interfaces.Len()
+    }
+
+    // Names the interface at a position.
+    fn InterfaceAt(self, index i32) String {
+        text.Copy(self.interfaces.At(index))
+    }
+
+    // Reports whether an interface is one of them.
+    fn Has(self, interface String) bool {
+        self.interfaces.Contains(interface)
+    }
+
+    // Lists the positions of the properties of an interface, in the order
+    // they were described.
+    fn Properties(self, interface String) texts.List {
+        var out = texts.NewList()
+        var index = 0
+        while index < self.owners.Len() {
+            if self.owners.Is(index, interface) {
+                out.Append(format.I32(index))
+            }
+            index += 1
+        }
+        out
+    }
+
+    // Finds a property of an interface, or -1.
+    fn Find(self, interface String, name String) i32 {
+        var index = 0
+        while index < self.owners.Len() {
+            const found = self.owners.Is(index, interface) &&
+                self.names.Is(index, name)
+            if found return index
+            index += 1
+        }
+        - 1
+    }
+
+    // Names the property at a position.
+    fn NameAt(self, index i32) String {
+        text.Copy(self.names.At(index))
+    }
+
+    // Returns the signature of the property at a position.
+    fn KindAt(self, index i32) String {
+        text.Copy(self.kinds.At(index))
+    }
+
+    // Reports whether the property at a position may be written.
+    fn WritableAt(self, index i32) bool {
+        self.writable.Is(index, "1")
+    }
+
+    fn add(
+        &self,
+        interface String,
+        name String,
+        kind String,
+        writable bool
+    ) void {
+        self.owners.Append(text.Copy(interface))
+        self.names.Append(text.Copy(name))
+        self.kinds.Append(text.Copy(kind))
+        if writable {
+            self.writable.Append("1")
+        } else {
+            self.writable.Append("")
+        }
+    }
+
+    // Returns the value of the property at a position from what the
+    // record stores for it: a value written by `Encoded`, else GVariant
+    // text, else the default of the property.
+    fn Value(self, index i32, stored String) busservice.Shape {
+        const kind = self.KindAt(index)
+        const decoded = decodedValue(stored, kind)
+        match decoded {
+            Some(shape): {
+                if shape.Signature == kind return shape
+            }
+            None: {}
+        }
+        if stored != "" {
+            const parsed = busservice.ParseVariantText(stored, kind)
+            match parsed {
+                Some(shape): {
+                    return shape
+                }
+                None: {}
+            }
+        }
+        const owner = self.owners.At(index)
+        const fallback = builtinDefault(owner, self.NameAt(index))
+        match fallback {
+            Some(shape): shape
+            None: zeroValue(kind)
+        }
+    }
+}
+
+fn builtinExtensions() Extensions {
+    var out = Extensions {
+        interfaces = texts.NewList()
+        owners = texts.NewList()
+        names = texts.NewList()
+        kinds = texts.NewList()
+        writable = texts.NewList()
+    }
+    const filter = "com.endlessm.ParentalControls.AppFilter"
+    out.interfaces.Append(text.Copy(filter))
+    out.add(filter, "AppFilter", "(bas)", true)
+    out.add(filter, "OarsFilter", "(sa{ss})", true)
+    out.add(filter, "AllowUserInstallation", "b", true)
+    out.add(filter, "AllowSystemInstallation", "b", true)
+    const limits = "com.endlessm.ParentalControls.SessionLimits"
+    out.interfaces.Append(text.Copy(limits))
+    out.add(limits, "LimitType", "u", true)
+    out.add(limits, "DailySchedule", "(uu)", true)
+    out.add(limits, "DailyLimit", "u", true)
+    const info = "com.endlessm.ParentalControls.AccountInfo"
+    out.interfaces.Append(text.Copy(info))
+    out.add(info, "IsParent", "b", true)
+    out
+}
+
+// The default value of a property of the parental controls interfaces.
+fn builtinDefault(interface String, name String) Option<busservice.Shape> {
+    const key = interface + "." + name
+    const prefix = "com.endlessm.ParentalControls."
+    if key == prefix + "AppFilter.AppFilter" {
+        var shape = busservice.NewShape("(bas)")
+        shape.Flag(false)
+        shape.Count(0)
+        return .Some(shape)
+    }
+    if key == prefix + "AppFilter.OarsFilter" {
+        var shape = busservice.NewShape("(sa{ss})")
+        shape.Text("oars-1.1")
+        shape.Count(0)
+        return .Some(shape)
+    }
+    if key == prefix + "AppFilter.AllowUserInstallation" {
+        return .Some(flagShape(true))
+    }
+    if key == prefix + "AppFilter.AllowSystemInstallation" {
+        return .Some(flagShape(false))
+    }
+    sessionDefault(key, prefix)
+}
+
+fn sessionDefault(key String, prefix String) Option<busservice.Shape> {
+    if key == prefix + "SessionLimits.LimitType" {
+        return .Some(numberShape("u", 0))
+    }
+    if key == prefix + "SessionLimits.DailySchedule" {
+        var shape = busservice.NewShape("(uu)")
+        shape.Number(0)
+        shape.Number(86400)
+        return .Some(shape)
+    }
+    if key == prefix + "SessionLimits.DailyLimit" {
+        return .Some(numberShape("u", 86400))
+    }
+    if key == prefix + "AccountInfo.IsParent" return .Some(flagShape(false))
+    .None
+}
+
+fn flagShape(value bool) busservice.Shape {
+    var shape = busservice.NewShape("b")
+    shape.Flag(value)
+    shape
+}
+
+fn numberShape(kind String, value i64) busservice.Shape {
+    var shape = busservice.NewShape(kind)
+    shape.Number(value)
+    shape
+}
+
+fn textShape(value String) busservice.Shape {
+    var shape = busservice.NewShape("s")
+    shape.Text(value)
+    shape
+}
+
+// The value a property holds when nothing was stored and it has no
+// default, as the reference makes it.
+fn zeroValue(kind String) busservice.Shape {
+    if kind == "b" return flagShape(false)
+    if kind == "s" return textShape("")
+    if kind == "u" || kind == "i" || kind == "x" return numberShape(kind, 0)
+    if kind == "t" {
+        var shape = busservice.NewShape("t")
+        shape.Long(0)
+        return shape
+    }
+    if kind == "d" {
+        var shape = busservice.NewShape("d")
+        shape.Real(0.0)
+        return shape
+    }
+    if kind == "as" {
+        var shape = busservice.NewShape("as")
+        shape.Count(0)
+        return shape
+    }
+    const empty = busservice.ParseVariantText("@" + kind + " []", kind)
+    match empty {
+        Some(shape): shape
+        None: textShape("")
+    }
+}
+
+// Loads the interfaces: the built-in ones, then those described by the
+// `.xml` files of a directory, in the order of their names. A file over a
+// megabyte or one that is not XML is passed over, as is an interface
+// already known, one whose name has no dot, and one with no property left.
+fn LoadExtensions(directory String) Extensions {
+    var out = builtinExtensions()
+    const files = descriptionFiles(directory)
+    var index = 0
+    while index < files.Len() {
+        const path = joined(directory, files.At(index))
+        index += 1
+        const read = readFile(path)
+        match read {
+            Err(why): {}
+            Ok(data): {
+                const size = data.Len() else {
+                    continue
+                }
+                if size <= 1048576 {
+                    addDescribed(&out, $data)
+                }
+            }
+        }
+    }
+    out
+}
+
+fn descriptionFiles(directory String) texts.List {
+    var out = texts.NewList()
+    const names = sysfiles.Children(directory)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if text.EndsWith(name, ".xml") {
+            out.Append(text.Copy(name))
+        }
+    }
+    out.Sorted()
+}
+
+// What one interface element of a description file holds.
+fn addDescribed(&out Extensions, $data own bytes.Bytes) void {
+    var reader = xml.NewDecoder($data)
+    const found = readNode(&reader)
+    match found {
+        Err(reason): {}
+        Ok(node): {
+            var index = 0
+            while index < node.Len() {
+                addInterface(&out, node.At(index))
+                index += 1
+            }
+        }
+    }
+}
+
+fn addInterface(&out Extensions, encoded String) void {
+    const lines = texts.Split(encoded, 31)
+    const name = lines.At(0)
+    if out.Has(name) || !text.Contains(name, ".") return
+    var added = 0
+    var index = 1
+    while index + 2 < lines.Len() {
+        const property = lines.At(index)
+        const kind = lines.At(index + 1)
+        const access = lines.At(index + 2)
+        index += 3
+        if property == "" || !busservice.GoSignature(kind) continue
+        out.add(name, property, kind, text.Contains(access, "write"))
+        added += 1
+    }
+    if added > 0 {
+        out.interfaces.Append(text.Copy(name))
+    }
+}
+
+// Reads a description the way Go's xml.Unmarshal fills the reference's
+// node type: the first element, the `interface` elements right inside it
+// and the `property` elements right inside those, by local name whatever
+// their name space. Each interface comes back as its name and the name,
+// type and access of each property, with a unit separator between them.
+fn readNode(&reader xml.Decoder) Result<texts.List, String> {
+    var started = false
+    while !started {
+        const next = reader.Token() else reason {
+            return .Err(reason)
+        }
+        started = next.IsStart()
+    }
+    var out = texts.NewList()
+    while true {
+        const step = childOf(&reader, "interface") else reason {
+            return .Err(reason)
+        }
+        if step.ended return .Ok(out)
+        const read = readInterface(&reader, step.token) else reason {
+            return .Err(reason)
+        }
+        out.Append(text.Copy(read))
+    }
+    .Ok(out)
+}
+
+fn deepest() i32 {
+    10000
+}
+
+// Where reading the children of an element stopped: at its end, or at a
+// child with the name looked for.
+struct child {
+    ended bool
+    token xml.Token
+}
+
+// Reads up to the next child element with a name, passing over every
+// other element and anything else, or up to the end of the element.
+fn childOf(&reader xml.Decoder, wanted String) Result<child, String> {
+    while true {
+        const next = reader.Token() else reason {
+            return .Err(reason)
+        }
+        if next.IsEnd() return .Ok(child { ended = true token = next })
+        if next.IsStart() && next.Local == wanted {
+            return .Ok(child { ended = false token = next })
+        }
+        if next.IsStart() {
+            reader.Skip() else reason {
+                return .Err(reason)
+            }
+        }
+    }
+    .Err("unreachable")
+}
+
+fn readInterface(&reader xml.Decoder, start xml.Token) Result<String, String> {
+    if reader.Depth() > deepest() return .Err("exceeded max depth")
+    var out = start.Attribute("name")
+    while true {
+        const step = childOf(&reader, "property") else reason {
+            return .Err(reason)
+        }
+        if step.ended return .Ok(out)
+        const read = readProperty(&reader, step.token) else reason {
+            return .Err(reason)
+        }
+        out += read
+    }
+    .Ok(out)
+}
+
+fn readProperty(&reader xml.Decoder, start xml.Token) Result<String, String> {
+    if reader.Depth() > deepest() return .Err("exceeded max depth")
+    const separator = texts.FromCode(31)
+    const out = separator + start.Attribute("name") + separator +
+        start.Attribute("type") + separator + start.Attribute("access")
+    const step = childOf(&reader, "") else reason {
+        return .Err(reason)
+    }
+    if !step.ended return .Err("unreachable")
+    .Ok(out)
+}
+
+// Decodes a value `Encoded` wrote: `dbus:` and, in standard base64, a
+// signal whose body is the value as a variant, read as godbus reads a
+// message. Nothing comes back for anything else.
+fn decodedValue(stored String, kind String) Option<busservice.Shape> {
+    if !text.StartsWith(stored, "dbus:") return .None
+    const encoded = texts.Slice(stored, 5, text.ByteLen(stored))
+    const canonical = canonicalBase64(texts.Replace(texts.Replace(encoded,
+                "\r", ""), "\n", ""))
+    const raw = bytes.DecodeBase64(canonical) else {
+        return .None
+    }
+    readStoredMessage($raw)
+}
+
+// Clears the bits past the end of the data in the last group of base64
+// text, which Go's decoder ignores and the runtime's refuses.
+fn canonicalBase64(value String) String {
+    const size = text.ByteLen(value)
+    if size < 4 || size % 4 != 0 || texts.ByteAt(value, size - 1) != 61 {
+        return text.Copy(value)
+    }
+    var at = size - 2
+    var unused u64 = 4
+    if texts.ByteAt(value, size - 2) == 61 {
+        at = size - 3
+        unused = 16
+    }
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz" +
+        "0123456789+/"
+    const found = text.Find(alphabet, texts.Slice(value, at, at + 1))
+    match found {
+        None: text.Copy(value)
+        Some(digit): {
+            const cleared = digit - digit % unused
+            texts.Slice(value, 0, at) +
+                texts.Slice(alphabet, cleared, cleared + 1) +
+                texts.Slice(value, at + 1, size)
+        }
+    }
+}
+
+// The header fields of a message that its kind and its validity depend on.
+struct headerFields {
+    path String
+    interface String
+    member String
+    errorName String
+    signature String
+    present String
+}
+
+// Returns the signature a header field holds, or nothing for an unknown
+// field.
+fn fieldKind(code u8) String {
+    if code == 1 return "o"
+    if code == 5 || code == 9 return "u"
+    if code == 8 return "g"
+    if code >= 2 && code <= 7 return "s"
+    ""
+}
+
+fn readField(&reader dbus.Decoder, &fields headerFields) bool {
+    reader.BeginStruct()
+    const code = reader.Byte()
+    const kind = reader.Signature()
+    const expected = fieldKind(code)
+    if expected == "" || kind != expected || reader.Failed() return false
+    fields.present += format.U32(u32.From(code)) + " "
+    if kind == "u" {
+        discard reader.Uint32()
+        return !reader.Failed()
+    }
+    if kind == "g" {
+        fields.signature = reader.Signature()
+        return !reader.Failed()
+    }
+    const value = reader.String()
+    if code == 1 {
+        fields.path = text.Copy(value)
+    }
+    if code == 2 {
+        fields.interface = text.Copy(value)
+    }
+    if code == 3 {
+        fields.member = text.Copy(value)
+    }
+    if code == 4 {
+        fields.errorName = text.Copy(value)
+    }
+    !reader.Failed()
+}
+
+fn has(fields headerFields, code String) bool {
+    text.Contains(" " + fields.present, " " + code + " ")
+}
+
+// Checks a header as godbus does before it reads the body.
+fn validHeader(kind u8, flags u8, fields headerFields) bool {
+    if flags > 7 || kind == 0 || kind > 4 return false
+    const required = requiredFields(kind)
+    var index = 0
+    while index < required.Len() {
+        if !has(fields, required.At(index)) return false
+        index += 1
+    }
+    if has(fields, "1") && !dbus.ValidObjectPath(fields.path) return false
+    if has(fields, "2") && !dbus.ValidInterface(fields.interface) return false
+    if has(fields, "3") && !dbus.ValidMember(fields.member) return false
+    !has(fields, "4") || dbus.ValidInterface(fields.errorName)
+}
+
+fn requiredFields(kind u8) texts.List {
+    if kind == 1 return texts.Fields("1 3")
+    if kind == 2 return texts.Fields("5")
+    if kind == 3 return texts.Fields("4 5")
+    texts.Fields("1 2 3")
+}
+
+// Reads a whole message as godbus's DecodeMessage does and returns the
+// value its body holds, when the body is one variant.
+fn readStoredMessage($raw own bytes.Bytes) Option<busservice.Shape> {
+    const size = raw.Len() else {
+        return .None
+    }
+    const order = raw.At(0) else {
+        return .None
+    }
+    if order != 108 && order != 66 return .None
+    const kept = raw.Slice(0, size) else {
+        return .None
+    }
+    var reader = dbus.NewDecoder($raw, order == 66)
+    const read = readHeader(&reader)
+    const header = match read {
+        None: {
+            return .None
+        }
+        Some(found): found
+    }
+    const start = (reader.Position() + 7) / 8 * 8
+    const length = header.length
+    if start + length > size || !validHeader(header.kind, header.flags,
+        header.fields) {
+        return .None
+    }
+    if header.fields.signature != "v" return .None
+    const body = kept.Slice(start, start + length) else {
+        return .None
+    }
+    readVariant($body, order == 66)
+}
+
+// The fixed part of a message header and the fields that follow it.
+struct storedHeader {
+    kind u8
+    flags u8
+    length u64
+    fields headerFields
+}
+
+// Reads a message header as godbus reads one, refusing the sizes it
+// refuses.
+fn readHeader(&reader dbus.Decoder) Option<storedHeader> {
+    // The byte order was read before the decoder was made.
+    discard reader.Byte()
+    const kind = reader.Byte()
+    const flags = reader.Byte()
+    // The protocol version is not checked when a value is read back.
+    discard reader.Byte()
+    const length = u64.From(reader.Uint32())
+    // The serial of a stored value means nothing.
+    discard reader.Uint32()
+    const end = reader.BeginArray(8)
+    if reader.Failed() return .None
+    const fieldsLength = end - reader.Position()
+    if fieldsLength > 67108864 || fieldsLength + length + 16 > 134217728 {
+        return .None
+    }
+    var fields = headerFields {
+        path = ""
+        interface = ""
+        member = ""
+        errorName = ""
+        signature = ""
+        present = ""
+    }
+    while reader.More(end) {
+        if !readField(&reader, &fields) return .None
+    }
+    if reader.Failed() return .None
+    .Some(storedHeader {
+        kind = kind
+        flags = flags
+        length = length
+        fields = fields
+    })
+}
+
+fn readVariant($body own bytes.Bytes, bigEndian bool) Option<busservice.Shape> {
+    var reader = dbus.NewDecoder($body, bigEndian)
+    const kind = reader.Signature()
+    if reader.Failed() || !busservice.GoSignature(kind) return .None
+    var cursor = dbus.NewSignatureCursor(kind)
+    if cursor.Single() != kind return .None
+    busservice.DecodeShape(&reader, kind)
+}
+
+// Writes a value the way the reference stores the value of a property:
+// `dbus:` and, in standard base64, a signal whose body is the value as a
+// variant.
+fn Encoded(value busservice.Shape) Option<String> {
+    var signal = dbus.NewSignal("/v", "v.v", "v")
+    const created = dbus.NewEncoder()
+    const encoder = match created {
+        None: {
+            return .None
+        }
+        Some(found): found
+    }
+    var body = encoder
+    body.Variant(value.Signature)
+    if !value.Encode(&body) return .None
+    if !signal.SetArguments("v", $body) return .None
+    const wire = dbus.Marshal(signal, 0)
+    match wire {
+        None: .None
+        Some(data): {
+            const written = bytes.EncodeBase64(data) else {
+                return .None
+            }
+            .Some("dbus:" + written)
+        }
+    }
+}
+
+// Reads a position `Properties` listed.
+fn positionOf(written String) i32 {
+    const position = i32.From(idOf(written)) else {
+        return -1
+    }
+    position
+}

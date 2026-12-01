@@ -54,29 +54,42 @@ empty: SintyOS keeps no wtmp.
 
     sinty-accountsd                       serve on the system bus
     sinty-accountsd -root DIR             use DIR/etc and DIR/var/lib instead of /
+    sinty-accountsd -interfaces DIR       read extension interfaces from DIR
     sinty-accountsd -session-bus          serve on the session bus, for testing
 
 ## Use as a library
 
-The daemon is the `accounts` package. SintyOS serves it inside sinty-logind,
-which owns the logins and the seat, so one process answers for users and
-sessions:
+The service is the `sinty.accounts` package in `core`, published in the
+Foundation registry. SintyOS serves it inside sinty-logind, which owns the
+logins and the seat, so one process answers for users and sessions. The
+package does no waiting of its own: the program that holds the bus connection
+runs the loop and hands it what arrives.
 
-    svc := accounts.New(conn, accounts.Options{Root: "/", InterfacesDir: dir})
-    svc.Export()
-    conn.RequestName(accounts.BusName, dbus.NameFlagDoNotQueue)
-    go svc.Watch(stop)
+    var service = accounts.NewService("/", interfaces)
+    service.Start(&bus)
+    // take accounts.BusName() on the bus
+    service.Follow(&bus)
+    // in the loop:
+    //   a method call            -> service.Handle(&bus, call)
+    //   a method return or error -> service.Returned(&bus, reply)
+    //   service.Descriptor() readable -> service.Readable(&bus)
+    //   after service.Deadline() ms   -> service.Due(&bus)
+
+Polkit is asked without blocking: a call that needs an answer from polkit is
+held until `Returned` receives it, then answered.
 
 `sinty-accountsd` serves it on its own.
 
 ## Build
 
     make build            # ./sinty-accountsd
-    make static           # stripped static binary for the image
-    make test
-    go build ./...        # plain build
+    make test             # compares the user database and the store with their references
+    make check            # formatting and lint
 
-Requires Go >= 1.25 and Linux. The only non-stdlib dependency is
-`github.com/godbus/dbus/v5`. The tests start a private `dbus-daemon`.
+Written in [Foundation](https://lang.foundation). Requires the Foundation SDK
+1.0.0, Foundation Build and Linux. The packages it uses come from the
+Foundation registry.
 
-Packaging notes are in `packaging/`.
+`core/testdata` holds the account files, the stand-ins for the shadow tools
+and the references the tests are compared with, taken from the Go
+implementation this one replaces.

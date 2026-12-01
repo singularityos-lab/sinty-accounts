@@ -7,9 +7,15 @@ Thanks for your interest in contributing!
 ```bash
 git clone https://github.com/singularityos-lab/sinty-accounts
 cd sinty-accounts
-go build ./...
-go test ./...
+make build
+make test
+make check
 ```
+
+The build needs the [Foundation SDK](https://github.com/mirkobrombin/foundation-lang/releases);
+`make check` runs the formatter check and the linter of the
+[Foundation Code Standard](https://github.com/mirkobrombin/foundation-lang/blob/v1.0.0/docs/foundation-code-standard.md),
+which must report nothing.
 
 ## Guidelines
 

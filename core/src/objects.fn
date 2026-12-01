@@ -1,0 +1,299 @@
+package sinty.accounts
+
+import busservice
+import dbus
+import std.text
+import texts
+
+fn userMethods() texts.List {
+    texts.Fields(
+        "SetUserName:name:s SetRealName:name:s SetEmail:email:s " +
+        "SetLanguage:language:s SetFormatsLocale:formats_locale:s " +
+        "SetInputSources:sources:aa{ss} SetXSession:x_session:s " +
+        "SetSession:session:s SetSessionType:session_type:s " +
+        "SetLocation:location:s SetHomeDirectory:homedir:s " +
+        "SetShell:shell:s SetXHasMessages:has_messages:b " +
+        "SetXKeyboardLayouts:layouts:as SetBackgroundFile:filename:s " +
+        "SetIconFile:filename:s SetLocked:locked:b " +
+        "SetAccountType:accountType:i SetPasswordMode:mode:i " +
+        "SetPassword:password:s:hint:s SetPasswordHint:hint:s " +
+        "SetAutomaticLogin:enabled:b"
+    )
+}
+
+// Adds methods written as `Name:argument:type:argument:type`, every
+// argument going in.
+fn describeMethods(&node busservice.Introspection, listed texts.List) void {
+    var index = 0
+    while index < listed.Len() {
+        const parts = texts.Split(listed.At(index), 58)
+        index += 1
+        node.Method(parts.At(0))
+        var at = 1
+        while at + 1 < parts.Len() {
+            node.In(parts.At(at), parts.At(at + 1))
+            at += 2
+        }
+    }
+}
+
+// Adds the properties of a list written as `Name:type`, all read only.
+fn describeProperties(
+    &node busservice.Introspection,
+    properties texts.List
+) void {
+    var index = 0
+    while index < properties.Len() {
+        const item = properties.At(index)
+        index += 1
+        const colon = text.Find(item, ":")
+        match colon {
+            None: {}
+            Some(at): {
+                node.Property(texts.Slice(item, 0, at),
+                    texts.Slice(item, at + 1, text.ByteLen(item)), "read")
+            }
+        }
+    }
+}
+
+fn managerXML() String {
+    var node = busservice.NewIntrospection(ManagerPath())
+    node.Introspectable()
+    node.Properties()
+    node.Interface(managerInterface())
+    node.Method("ListCachedUsers")
+    node.Out("users", "ao")
+    node.Method("FindUserById")
+    node.In("id", "x")
+    node.Out("user", "o")
+    node.Method("FindUserByName")
+    node.In("name", "s")
+    node.Out("user", "o")
+    node.Method("CreateUser")
+    node.In("name", "s")
+    node.In("fullname", "s")
+    node.In("accountType", "i")
+    node.Out("user", "o")
+    node.Method("CacheUser")
+    node.In("name", "s")
+    node.Out("user", "o")
+    node.Method("UncacheUser")
+    node.In("name", "s")
+    node.Method("DeleteUser")
+    node.In("id", "x")
+    node.In("removeFiles", "b")
+    node.Method("GetUsersLanguages")
+    node.Out("languages", "as")
+    node.Signal("UserAdded")
+    node.Carries("user", "o")
+    node.Signal("UserDeleted")
+    node.Carries("user", "o")
+    describeProperties(&node, texts.Fields("DaemonVersion:s HasNoUsers:b " +
+            "HasMultipleUsers:b AutomaticLoginUsers:ao"))
+    node.Peer()
+    node.Text()
+}
+
+methods Service {
+    fn userXML(self, uid u32) String {
+        var node = busservice.NewIntrospection(UserPath(uid))
+        node.Introspectable()
+        node.Properties()
+        node.Interface(UserInterface())
+        describeMethods(&node, userMethods())
+        node.Method("GetPasswordExpirationPolicy")
+        const outs = texts.Fields("expiration_time last_change_time " +
+            "min_days_between_changes max_days_between_changes days_to_warn " +
+            "days_after_expiration_until_lock")
+        var index = 0
+        while index < outs.Len() {
+            node.Out(outs.At(index), "x")
+            index += 1
+        }
+        node.Signal("Changed")
+        describeProperties(&node, userProperties())
+        index = 0
+        while index < self.extensions.Len() {
+            const interface = self.extensions.InterfaceAt(index)
+            index += 1
+            node.Interface(interface)
+            const positions = self.extensions.Properties(interface)
+            var at = 0
+            while at < positions.Len() {
+                const position = positionOf(positions.At(at))
+                at += 1
+                var access = "read"
+                if self.extensions.WritableAt(position) {
+                    access = "readwrite"
+                }
+                node.Property(self.extensions.NameAt(position),
+                    self.extensions.KindAt(position), access)
+            }
+        }
+        node.Peer()
+        node.Text()
+    }
+
+    // Answers a call to the properties of a user.
+    fn userProperties(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message,
+        uid u32,
+        &run gate
+    ) Result<own dbus.Message, problem> {
+        const request = busservice.ReadPropertyRequest(call)
+        if call.Member == "Set" return self.setProperty(&bus, call, uid, &run)
+        const found = self.accountOf(uid) else why {
+            return .Err(why)
+        }
+        const read = self.valuesOf(request.Interface, found)
+        const set = match read {
+            None: {
+                return .Err(busProblem("UnknownInterface", request.Interface))
+            }
+            Some(values): values
+        }
+        if request.Interface != UserInterface() {
+            const caller = run.callerOf(&bus) else {
+                return .Err(denial())
+            }
+            if caller != uid && !self.check(&bus, &run, administer()) {
+                if run.Waits() return .Err(waiting())
+                return .Err(denial())
+            }
+        }
+        if call.Member == "GetAll" {
+            return .Ok(busservice.ValuesReply(call, set.values))
+        }
+        const reply = busservice.ValueReply(call, set.values, request.Name)
+        match reply {
+            None: .Err(unknownProperty(request.Interface, request.Name))
+            Some(value): .Ok(value)
+        }
+    }
+
+    fn setProperty(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message,
+        uid u32,
+        &run gate
+    ) Result<own dbus.Message, problem> {
+        const request = busservice.ReadPropertyRequest(call)
+        const interface = text.Copy(request.Interface)
+        const name = text.Copy(request.Name)
+        if interface == UserInterface() {
+            return .Err(busProblem("PropertyReadOnly", name))
+        }
+        if !self.extensions.Has(interface) {
+            return .Err(unknownProperty(interface, name))
+        }
+        const position = self.extensions.Find(interface, name)
+        if position < 0 return .Err(unknownProperty(interface, name))
+        if !self.extensions.WritableAt(position) {
+            return .Err(busProblem("PropertyReadOnly", name))
+        }
+        const written = writtenShape(call)
+        const value = match written {
+            None: {
+                return .Err(busProblem("InvalidArgs", "wrong type for " + name))
+            }
+            Some(shape): shape
+        }
+        if value.Signature != self.extensions.KindAt(position) {
+            return .Err(busProblem("InvalidArgs", "wrong type for " + name))
+        }
+        const encoded = Encoded(value)
+        const stored = match encoded {
+            None: {
+                return .Err(failure("cannot encode the value"))
+            }
+            Some(found): found
+        }
+        const admittedFound = self.admitted(
+            &bus, &run, uid, administer(), true
+        ) else why {
+            return .Err(why)
+        }
+        var found = admittedFound
+        found.record.Set(interface, name, stored)
+        self.saved(&bus, call, found)
+    }
+
+    // Answers a call to an object of the service, or nothing while polkit
+    // is asked.
+    fn answer(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message,
+        &run gate
+    ) Result<own dbus.Message, problem> {
+        const table = self.table()
+        const resolved = table.Resolve(call)
+        if resolved.Pings() {
+            return .Ok(busservice.PeerReply(call, bus.ServerID))
+        }
+        if resolved.Lists() {
+            return .Ok(busservice.TextReply(call, table.Children(call.Path)))
+        }
+        if !resolved.Reaches() return .Ok(resolved.Refusal(call))
+        const interface = text.Copy(resolved.Interface)
+        if call.Path == ManagerPath() {
+            return self.managerAnswer(&bus, call, interface, &run)
+        }
+        self.userAnswer(&bus, call, interface, &run)
+    }
+
+    fn managerAnswer(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message,
+        interface String,
+        &run gate
+    ) Result<own dbus.Message, problem> {
+        if interface == introspectableInterface() {
+            return .Ok(busservice.TextReply(call, managerXML()))
+        }
+        if interface == propertiesInterface() {
+            return .Ok(self.managerProperties(call))
+        }
+        self.managerCall(&bus, call, &run)
+    }
+
+    fn userAnswer(
+        &self,
+        &bus busservice.Bus,
+        call dbus.Message,
+        interface String,
+        &run gate
+    ) Result<own dbus.Message, problem> {
+        const from = text.ByteLen(ManagerPath()) + 5
+        const uid = idOf(texts.Slice(call.Path, from, text.ByteLen(call.Path)))
+        if interface == introspectableInterface() {
+            return .Ok(busservice.TextReply(call, self.userXML(uid)))
+        }
+        if interface == propertiesInterface() {
+            return self.userProperties(&bus, call, uid, &run)
+        }
+        self.userCall(&bus, call, uid, &run)
+    }
+}
+
+// Reads the value a call to `Properties.Set` carries.
+fn writtenShape(call dbus.Message) Option<busservice.Shape> {
+    if call.Signature != "ssv" return .None
+    const arguments = call.Arguments()
+    match arguments {
+        None: .None
+        Some(decoder): {
+            var reader = decoder
+            reader.Skip("s")
+            reader.Skip("s")
+            const kind = reader.Signature()
+            if reader.Failed() return .None
+            busservice.DecodeShape(&reader, kind)
+        }
+    }
+}

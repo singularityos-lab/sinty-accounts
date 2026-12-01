@@ -3,6 +3,7 @@ package sinty.accounts
 import linux
 import std.bytes
 import std.text
+import texts
 
 // Why a file could not be read: the message in Go's words and the kind of
 // failure callers tell apart.
@@ -67,8 +68,10 @@ fn readAll(descriptor i32, path String) Result<own bytes.Bytes, failure> {
     .Ok(done)
 }
 
-// Joins two parts of a path with one slash.
+// Joins two parts of a path as Go's filepath.Join does.
 fn joined(directory String, name String) String {
-    if text.EndsWith(directory, "/") return directory + name
-    directory + "/" + name
+    var parts = texts.NewList()
+    parts.Append(text.Copy(directory))
+    parts.Append(text.Copy(name))
+    texts.JoinPath(parts)
 }

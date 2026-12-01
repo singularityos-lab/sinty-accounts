@@ -1,27 +1,30 @@
 BIN := sinty-accountsd
 PREFIX ?= /usr
+FOUNDATION ?= foundation
+FOUNDATIONC ?= foundationc
+SCRATCH ?= $(CURDIR)/.test
 
-.PHONY: all build static test vet install clean
+.PHONY: all build test check install clean
 
 all: build
 
 build:
-	go build -o $(BIN) ./cmd/sinty-accountsd
-
-static:
-	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o $(BIN) ./cmd/sinty-accountsd
+	$(FOUNDATION) build . -o $(BIN)
 
 test:
-	go test ./...
+	rm -rf $(SCRATCH) && mkdir -p $(SCRATCH)
+	cd core && TMPDIR=$(SCRATCH) $(FOUNDATION) test .
+	rm -rf $(SCRATCH)
 
-vet:
-	go vet ./...
+check:
+	$(FOUNDATIONC) format --check . && $(FOUNDATIONC) lint .
+	cd core && $(FOUNDATIONC) format --check . && $(FOUNDATIONC) lint .
 
-install: static
+install: build
 	install -Dm755 $(BIN) $(DESTDIR)$(PREFIX)/libexec/$(BIN)
 	install -Dm644 packaging/org.freedesktop.Accounts.conf $(DESTDIR)$(PREFIX)/share/dbus-1/system.d/org.freedesktop.Accounts.conf
 	install -Dm644 packaging/org.freedesktop.Accounts.service $(DESTDIR)$(PREFIX)/share/dbus-1/system-services/org.freedesktop.Accounts.service
 	install -Dm644 packaging/sinty-accounts.service $(DESTDIR)$(PREFIX)/lib/systemd/system/sinty-accounts.service
 
 clean:
-	rm -f $(BIN)
+	rm -rf $(BIN) $(SCRATCH)
