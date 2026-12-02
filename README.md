@@ -82,7 +82,7 @@ held until `Returned` receives it, then answered.
 
 ## Build
 
-    make build            # ./sinty-accountsd
+    make build            # build/sinty-accountsd
     make test             # compares the user database and the store with their references
     make check            # formatting and lint
 
