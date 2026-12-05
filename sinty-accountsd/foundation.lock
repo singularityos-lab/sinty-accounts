@@ -1,21 +1,26 @@
 format foundation.lock/v1
 root sinty.accountsd 1.0.0
 target linux
-package busservice 0.1.17 sha256:6f55ae321c3357eeff57df9296751d6dfc66ccc644700816dac7e6a45fbd6027 registry foundation
-package dbus 0.1.4 sha256:c59768dbce11f6f46ffa0274d26b6bbf73e5770f62c09678ac0f9d2e5eebc447 registry foundation
-package dirwatch 0.1.0 sha256:ebc098460a000a56d9b0a41166c135a0b7cdf6bf5ffb95af4335f751ad8f08ce registry foundation
+package busservice 0.1.19 sha256:95ff08469ba3596fe3ae7de2028a9bf568a776737fa28aa00287cc03613b6905 registry foundation
+package dbus 0.1.5 sha256:4a293f8a0a83c1b7ca9c9552c761ed0262fdcc1f66b1312820505d4a04635fe2 registry foundation
+package dirwatch 0.1.1 sha256:328f2788933a3fd132e2ba1f668ab70f4ef3bf394652afbbde0ec46b57148b87 registry foundation
 package flags 0.1.0 sha256:dc5caa461a424752301eba68285ed3f178807d76bd03533aaef511b236ee6c75 registry foundation
-package linux 0.1.39 sha256:cfd25871735c00d083596fa07ee87df71d57ab39e2208bb71e282df93138b701 registry foundation
-package sinty.accounts 0.1.1 sha256:5397147fcdd6a7cb5351d6404cfffe5fb5b890cf123a5a8ddfd853651707d9bc path ../core
-package sysfiles 0.1.4 sha256:42a8ae093b0347f722a16675e0971a493ee6a2648b5ace4b9e16516883fa171a registry foundation
-package texts 0.1.10 sha256:97d0feefaf134bf1433d5f47a35e7d445bd59e39d1b589bfd3e10bf91e3e88d3 registry foundation
+package gvariant 0.1.0 sha256:6de2c087fd8ac6aabe8d37d7dd351dd8505e810bab2d8396795822b7928d3902 registry foundation
+package linux 0.2.5 sha256:7e45faf2944572403cdc25b30d1cbe1652eb569790fe2898a12d2863f1a2205d registry foundation
+package reals 0.1.4 sha256:ff4baa3e7e3e3c7e963f0d016fac9bfda77aea7fbc4105cd24ccb1773ed8786c registry foundation
+package sinty.accounts 0.1.2 sha256:48d8ac6c526714c09c46c6ad454fce40ecdb13d3efd395e04851cf102ba9fbd7 path ../core
+package sysfiles 0.1.5 sha256:be21c7606b41621a88bd5ba5298d55ed69b616302b321cd05861dfc69a7d67a3 registry foundation
+package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
 package xml 0.1.0 sha256:1422e0ddb2ab93cb6401043f2721a8b469820cde75a13f132e8fefa0cfa1e640 registry foundation
 edge busservice dbus
 edge busservice linux
 edge busservice texts
+edge dbus gvariant
 edge dirwatch linux
 edge dirwatch texts
 edge flags texts
+edge gvariant reals
+edge gvariant texts
 edge linux texts
 edge sinty.accounts busservice
 edge sinty.accounts dbus
