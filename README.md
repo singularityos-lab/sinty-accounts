@@ -2,7 +2,7 @@
 
 A native replacement for `accounts-daemon` (accountsservice) on SintyOS. It owns
 `org.freedesktop.Accounts` on the system bus and serves the same object tree, so
-the Singularity settings, the greeter, the lock screen, the portals and any
+the Sinty settings, the greeter, the lock screen, the portals and any
 other client of the Accounts API keep working against it unchanged.
 
 ## Why it exists
